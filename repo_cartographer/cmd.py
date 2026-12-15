@@ -786,6 +786,15 @@ def _impl_attached(store, query: str, paths: list[str], body: str, cap: int, bud
     # 按符号边界收窄，而不是固定 40 行：
     # 短函数不该连带后面几个函数，长函数也不该被 40 行腰斩。
     extent = _symbol_extent(info["lines"], line, store.symbols_of(path), IMPL_AROUND)
+    all_lines = info["lines"]
+    # 剥掉头部空行：`line - 2` 是为了保住装饰器和紧邻注释，
+    # 但那两行常常是空行——空行不承载信息，只会把 range 撑大。
+    while start_line < line and not all_lines[start_line - 1].strip():
+        start_line += 1
+    # 再从尾部剥掉空行：`range: [39, 48]` 里 39/40/47/48 全是空行，
+    # 那四行什么信息都不给，却占了 body 的字节和读者的注意力。
+    while extent > line and not all_lines[extent - 1].strip():
+        extent -= 1
     around = max(1, extent - start_line + 1)
     body_impl, start, end, truncated = _window_slice(info["lines"], start_line, around, room)
     if not body_impl:
