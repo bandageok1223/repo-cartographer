@@ -468,7 +468,9 @@ def cmd_symbols(store, path_glob, budget="normal") -> dict:
     #
     # 折中：取两者的较小值——小预算受固定开销限制，大预算受比例限制。
     OVERHEAD_FIXED = 500
-    body_cap = min(cap - OVERHEAD_FIXED, int(cap * 0.62))
+    # 0.55 而不是 0.62：真实 MCP 报文比内层 dict 多约 25%，
+    # 0.62 在小 fixture 上刚好顶到 1276B > 1200（实测）。
+    body_cap = min(cap - OVERHEAD_FIXED, int(cap * 0.55))
     body_cap = max(1, body_cap)
     body, clamped = head_bytes(body, body_cap)
     truncated = truncated or clamped
