@@ -1,0 +1,59 @@
+# ---- Python 标准 ----
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+*.pyd
+*.egg-info/
+.eggs/
+dist/
+build/
+sdist/
+wheels/
+pip-wheel-metadata/
+MANIFEST
+.venv/
+venv/
+env/
+ENV/
+.python-version
+
+# ---- 测试与类型检查 ----
+.pytest_cache/
+.tox/
+.nox/
+.coverage
+.coverage.*
+htmlcov/
+coverage.xml
+.mypy_cache/
+.ruff_cache/
+.pyright/
+
+# ---- 本项目的运行产物 ----
+# 索引库（可随时由 index 重建，不进版本库）
+.repo-cartographer.db
+.repo-cartographer.db-journal
+.repo-cartographer.db-wal
+.repo-cartographer.db-shm
+.repo-cartographer.*
+# 任何位置的 SQLite 临时文件（WAL / SHM / journal）
+*.db-wal
+*.db-shm
+*.db-journal
+# dump 出来的全量图（体积大，属于生成物）
+codebase.map.tsv
+codebase.map.jsonl
+codebase.map.json
+# bench.py 的输出
+bench-out/
+bench-results.json
+
+# ---- 编辑器 / 系统 ----
+.idea/
+.vscode/
+*.swp
+*~
+.DS_Store
+Thumbs.db
+desktop.ini

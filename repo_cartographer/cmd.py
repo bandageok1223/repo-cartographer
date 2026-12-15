@@ -1,0 +1,917 @@
+"""五个读命令：map / symbols / read / search / dump。
+
+契约（CONTRACT.md）：每个都返回 dict，且必须带 `cost` 字段：
+    {"bytes_raw": int, "tokens_this_reply": int, "saving_pct": float}
+
+铁律 2 的落地方式（本模块唯一重要的事）：
+  * `body` 一定先按 UTF-8 字节裁到 <= BUDGETS[budget]，再交给调用方；
+  * 裁了就 `truncated = True`，并且给出 `next_range` / `next_cursor`
+    之类的二次拉取提示，绝不静默；
+  * `cost` 用**最终实际发出的 body** 计算 —— 不是估算，是实测。
+
+why 只留明细在头上、把长尾压成计数：全局化会把上下文撑爆（上游实测 -247%），
+所以 map 只回摘要，全量一律走 dump 落盘。
+"""
+
+from __future__ import annotations
+
+import json
+import re
+from pathlib import Path
+
+from . import BUDGETS
+from .scan import lang_of
+from .tokens import est_tokens, head_bytes, utf8_len
+
+__all__ = [
+    "cmd_map",
+    "cmd_symbols",
+    "cmd_read",
+    "cmd_search",
+    "cmd_dump",
+    "cmd_deps",
+    "budget_bytes",
+    "cost_of",
+]
+
+# 文件总字节的兜底：拿不到就用 0，避免整条命令因一次 stat 失败崩掉
+_MAX_SCAN_BYTES = 64 * 1024 * 1024
+
+
+def budget_bytes(budget: str) -> int:
+    """把预算名映射成字节数；未知名字按 normal 处理（宽进，但必须有界）。"""
+    if isinstance(budget, (int, float)):
+        return max(0, int(budget))
+    key = str(budget or "normal").strip().lower()
+    return BUDGETS.get(key, BUDGETS["normal"])
+
+
+def cost_of(body: str, bytes_raw: int) -> dict:
+    """实测成本：body 的真实字节数 / token 估算 / 相对原始内容的节省比例。"""
+    sent = utf8_len(body)
+    tokens = est_tokens(body)
+    raw = max(int(bytes_raw), 0)
+    if raw <= 0:
+        saving = 0.0
+    else:
+        saving = round(max(0.0, (1.0 - sent / float(raw)) * 100.0), 2)
+    return {
+        "bytes_raw": raw,
+        "bytes_this_reply": sent,
+        "tokens_this_reply": tokens,
+        "saving_pct": saving,
+    }
+
+
+def _fit(body: str, budget: str) -> tuple[str, bool]:
+    """把 body 压进预算，返回 (body, truncated)。"""
+    return head_bytes(body, budget_bytes(budget))
+
+
+def _repo_bytes(store) -> int:
+    try:
+        row = store.conn.execute("SELECT COALESCE(SUM(bytes),0) s FROM files").fetchone()
+        return int(row["s"]) if row else 0
+    except Exception:
+        return 0
+
+
+def _file_bytes(store, path: str) -> int:
+    row = store.get_file(path)
+    return int(row["bytes"]) if row else 0
+
+
+def _glob_to_re(pattern: str) -> re.Pattern[str]:
+    """glob -> 正则：`**` 跨目录，`*` 不跨目录，`?` 单字符。大小写不敏感。"""
+    p = pattern.replace("\\", "/")
+    out = []
+    i = 0
+    n = len(p)
+    while i < n:
+        c = p[i]
+        if c == "*":
+            if i + 1 < n and p[i + 1] == "*":
+                # `**/` 允许零层目录
+                if i + 2 < n and p[i + 2] == "/":
+                    out.append("(?:.*/)?")
+                    i += 3
+                    continue
+                out.append(".*")
+                i += 2
+                continue
+            out.append("[^/]*")
+            i += 1
+            continue
+        if c == "?":
+            out.append("[^/]")
+            i += 1
+            continue
+        out.append(re.escape(c))
+        i += 1
+    return re.compile("^" + "".join(out) + "$", re.IGNORECASE)
+
+
+def _match_glob(paths: list[str], pattern: str) -> list[str]:
+    """按 glob 过滤路径；没匹配上就退化成子串匹配（用户常只写文件名）。"""
+    rx = _glob_to_re(pattern)
+    hit = [p for p in paths if rx.match(p)]
+    if hit:
+        return hit
+    needle = pattern.strip("*").replace("\\", "/").lower()
+    return [p for p in paths if needle and needle in p.lower()]
+
+
+def _near_paths(store, needle: str, limit: int = 8) -> list[str]:
+    """not_found 时候选路径。
+
+    分四层，从严格到宽松，前一层有结果就不往下走：
+    1. 整串子串命中
+    2. 文件名完全相等
+    3. 词干子串命中
+    4. 模糊匹配（difflib）——兜住拼错、缩写、漏字母这些真实情况
+
+    第 4 层是关键：没有它，`mserver.py` 这种「漏了几个字母」的输入会拿到空列表，
+    而铁律 5 要求必须给出候选，让调用方自己判断。
+    """
+    needle = (needle or "").replace("\\", "/").strip().lower()
+    paths = [r["path"] for r in store.conn.execute("SELECT path FROM files ORDER BY path")]
+    if not needle:
+        return paths[:limit]
+
+    hit = [p for p in paths if needle in p.lower()]
+    if hit:
+        return hit[:limit]
+
+    base = needle.rsplit("/", 1)[-1]
+    hit = [p for p in paths if p.lower().rsplit("/", 1)[-1] == base]
+    if hit:
+        return hit[:limit]
+
+    stem = base.rsplit(".", 1)[0]
+    if stem:
+        hit = [p for p in paths if stem in p.lower()]
+        if hit:
+            return hit[:limit]
+
+    # 第 4 层：模糊匹配。拿文件名（含扩展名）和词干各算一次，
+    # 取较高的相似度，阈值 0.5 是为了容忍缩写但排除噪声。
+    import difflib
+
+    scored: list[tuple[float, str]] = []
+    for p in paths:
+        name = p.rsplit("/", 1)[-1]
+        name_stem = name.rsplit(".", 1)[0]
+        score = max(
+            difflib.SequenceMatcher(None, base, name.lower()).ratio(),
+            difflib.SequenceMatcher(None, stem, name_stem.lower()).ratio() if stem else 0.0,
+            # 输入是目标子序列也算（用户常漏字）：
+            # "mserver" 是 "mcp_server" 去掉 c p _ 的子序列
+            _subsequence_ratio(stem or base, name_stem.lower()),
+        )
+        if score >= 0.5:
+            scored.append((score, p))
+
+    if not scored:
+        # 一个都没有：至少给个目录线索，别让调用方两眼一黑
+        top = needle.rsplit("/", 1)[0] if "/" in needle else ""
+        if top:
+            hit = [p for p in paths if p.startswith(top)]
+            if hit:
+                return hit[:limit]
+        return []
+
+    scored.sort(key=lambda x: (-x[0], x[1]))
+    return [p for _, p in scored[:limit]]
+
+
+def _subsequence_ratio(needle: str, hay: str) -> float:
+    """needle 作为 hay 的子序列能匹配多少字符，返回 0..1。
+
+    子序列（允许中间插字）比子串宽松，能接住 "mserver" -> "mcp_server" 这类输入，
+    但仍有长度惩罚，避免短词乱命中。
+    """
+    if not needle or not hay:
+        return 0.0
+    i = 0
+    for ch in hay:
+        if i < len(needle) and ch == needle[i]:
+            i += 1
+    if i == 0:
+        return 0.0
+    matched = i / len(needle)
+    # 长度比做惩罚：needle 只占 hay 很小一部分时降权
+    length_penalty = min(1.0, len(needle) / max(1, len(hay)))
+    return matched * (0.75 + 0.25 * length_penalty)
+
+
+def _pick_definition_line(lines: list[str], hits: list[int]) -> int:
+    """多个同名命中时，挑最像「真正的定义行」的那个行号。
+
+    为什么需要这一步：同一个名字可能在文件里出现多次——
+      1. 模块文档字符串里照抄的接口契约（`    def build(...)` 无缩进的文本行）
+      2. 真正的实现（`    def build(self, ...) -> dict:`）
+    只取 hits[0] 会把用户带到文档字符串，读到一堆注释而不是代码。
+    返回错误的代码段比返回空更糟——用户会以为那就是实现。
+
+    打分：含定义关键字 > 行尾有冒号或花括号 > 缩进合理；最后按行号先后。
+    """
+    if not hits:
+        return 1
+    if len(hits) == 1:
+        return int(hits[0])
+
+    define_kw = re.compile(
+        r"\b(def|class|fn|func|function|fun|struct|interface|enum|trait|impl|"
+        r"module|type|const|let|var|public|private|protected)\b"
+    )
+
+    best, best_score = int(hits[0]), float("-inf")
+    for ln in hits:
+        idx = int(ln) - 1
+        if idx < 0 or idx >= len(lines):
+            continue
+        raw = lines[idx]
+        text = raw.strip()
+        score = 0.0
+        if define_kw.search(text):
+            score += 3.0
+        if text.endswith(":") or text.endswith("{") or text.endswith("{"):
+            score += 2.0
+        if re.match(r"^(def|class|fn|func|function|pub|public|private|protected|"
+                    r"async|static|export)\b", text):
+            score += 2.0
+        # 有缩进说明在某个作用域里；无缩进的定义行也可能是真定义，不加不减
+        if raw[:1] in (" ", "\t"):
+            score += 0.5
+        # 行号越大越可能是实现（契约摘要通常在文件开头），给极小权重做兜底
+        score += min(0.9, idx / max(1, len(lines)))
+        if score > best_score:
+            best, best_score = int(ln), score
+    return best
+
+
+def _read_text_file(store, path: str) -> str | None:
+    fp = store.root / path
+    try:
+        raw = fp.read_bytes()
+    except OSError:
+        return None
+    if len(raw) > _MAX_SCAN_BYTES:
+        return None
+    return raw.decode("utf-8", "replace")
+
+
+# ---------------------------------------------------------------------------
+# map —— 只回摘要，明细一律落盘
+# ---------------------------------------------------------------------------
+def cmd_map(store, budget="normal", top=25) -> dict:
+    """结构总览：按目录聚合 + 最重要的文件 + 符号最多的文件。
+
+    铁律 1：这里绝不吐全量符号表。全量走 cmd_dump。
+
+    预算策略：逐行累加，任何一行放不下就整行丢弃（绝不写半行），
+    确保 body 完整可读且严格 <= 预算。
+    """
+    conn = store.conn
+    cap = budget_bytes(budget)
+    n_files = conn.execute("SELECT COUNT(*) c FROM files").fetchone()["c"]
+    n_syms = conn.execute("SELECT COUNT(*) c FROM symbols").fetchone()["c"]
+    total_bytes = _repo_bytes(store)
+    langs = {
+        r["lang"]: r["c"]
+        for r in conn.execute("SELECT lang, COUNT(*) c FROM files GROUP BY lang ORDER BY c DESC")
+    }
+
+    # 按顶层目录聚合成一行摘要
+    dirs: dict[str, dict] = {}
+    for r in conn.execute("SELECT path, bytes, symbols FROM files ORDER BY path"):
+        rel = r["path"]
+        key = rel.split("/", 1)[0] + ("/" if "/" in rel else "")
+        d = dirs.setdefault(key, {"path": key, "files": 0, "symbols": 0, "bytes": 0})
+        d["files"] += 1
+        d["symbols"] += int(r["symbols"])
+        d["bytes"] += int(r["bytes"])
+
+    dir_rows = sorted(dirs.values(), key=lambda d: (-d["bytes"], d["path"]))
+    top_rows = conn.execute(
+        "SELECT path, lang, bytes, lines, symbols FROM files ORDER BY symbols DESC, bytes DESC LIMIT ?",
+        (max(1, int(top)),),
+    ).fetchall()
+    big_rows = conn.execute(
+        "SELECT path, lang, bytes, lines, symbols FROM files ORDER BY bytes DESC LIMIT ?",
+        (max(1, min(int(top), 10)),),
+    ).fetchall()
+
+    lines: list[str] = []
+    used = [0]  # 已用字节（含换行）
+
+    def push(line: str) -> bool:
+        """放得下就追加，返回是否成功。"""
+        need = utf8_len(line) + 1
+        if used[0] + need > cap:
+            return False
+        lines.append(line)
+        used[0] += need
+        return True
+
+    push(f"# repo map  {store.root}")
+    push(f"files={n_files} symbols={n_syms} bytes={total_bytes}")
+    push("langs: " + ", ".join(f"{k}:{v}" for k, v in langs.items()))
+
+    dirs_shown = 0
+    if push("") and push("## dirs (by bytes)"):
+        for d in dir_rows:
+            row = f"{d['path']:<32} files={d['files']:<5} symbols={d['symbols']:<6} bytes={d['bytes']}"
+            if not push(row):
+                rest = len(dir_rows) - dirs_shown
+                if rest > 0:
+                    push(f"... (+{rest} more dirs；用 dump 拿全量)")
+                break
+            dirs_shown += 1
+
+    # 下面两个小节只有在预算还有余量时才出现
+    if push("") and push("## 符号最多的文件"):
+        for r in top_rows:
+            push(f"{r['path']}  [{r['lang']}] lines={r['lines']} symbols={r['symbols']} bytes={r['bytes']}")
+
+    if push("") and push("## 最大的文件"):
+        for r in big_rows:
+            push(f"{r['path']}  bytes={r['bytes']} lines={r['lines']} symbols={r['symbols']}")
+
+    tail = "hint: 全量清单不进上下文（`dump --out map.json` 落盘）；单文件细节用 `read --anchor`。"
+    if not push(tail):
+        push("hint: 全量走 dump，细节走 read --anchor。")
+
+    raw = "\n".join(lines)
+    body, truncated = _fit(raw, budget)
+    result = {
+        "status": "ok",
+        "root": str(store.root),
+        "files": n_files,
+        "symbols": n_syms,
+        "bytes_raw_repo": total_bytes,
+        "langs": langs,
+        "dirs": dir_rows[: max(1, dirs_shown)],
+        "budget": str(budget),
+        "budget_bytes": cap,
+        "truncated": truncated,
+        "cost": cost_of(body, total_bytes),
+        "body": body,
+    }
+    if truncated:
+        result["next_cursor"] = "本回复被预算裁剪；`dump --out map.json` 拿全量，或换 --budget deep"
+        result["next_range"] = None
+    return result
+
+
+# ---------------------------------------------------------------------------
+# symbols —— 列某文件/某 glob 的符号表
+# ---------------------------------------------------------------------------
+def cmd_symbols(store, path_glob, budget="normal") -> dict:
+    conn = store.conn
+    all_paths = [r["path"] for r in conn.execute("SELECT path FROM files ORDER BY path")]
+    pattern = path_glob if path_glob else "*"
+    matched = _match_glob(all_paths, pattern)
+
+    if not matched:
+        return {
+            "status": "not_found",
+            "query": pattern,
+            "near_paths": _near_paths(store, pattern),
+            "cost": cost_of("", 0),
+        }
+
+    cap = budget_bytes(budget)
+    lines: list[str] = []
+    files_out: list[dict] = []
+    truncated = False
+    scanned_bytes = 0
+    total_matched = len(matched)
+    done = 0
+
+    for rel in matched:
+        row = store.get_file(rel)
+        if row is None:
+            continue
+        scanned_bytes += int(row["bytes"])
+        syms = store.symbols_of(rel)
+        head = f"## {rel} [{row['lang']}] lines={row['lines']} symbols={len(syms)}"
+        new_lines = [head] + [f"  {line:<6} {name}" for name, line in syms] + [""]
+        added = utf8_len("\n".join(new_lines)) + 1
+        if utf8_len("\n".join(lines)) + added > cap and done > 0:
+            truncated = True
+            break
+        lines.extend(new_lines)
+        files_out.append(
+            {"path": rel, "lang": row["lang"], "lines": row["lines"], "symbols": [n for n, _ in syms][:400]}
+        )
+        done += 1
+        if utf8_len("\n".join(lines)) > cap:
+            truncated = True
+            break
+
+    body, cut = _fit("\n".join(lines).rstrip("\n"), budget)
+    truncated = truncated or cut
+    result = {
+        "status": "ok",
+        "query": pattern,
+        "files": files_out,
+        "matched_files": total_matched,
+        "files_returned": len(files_out),
+        "budget": str(budget),
+        "budget_bytes": cap,
+        "truncated": truncated,
+        "cost": cost_of(body, scanned_bytes),
+        "body": body,
+    }
+    if truncated:
+        rest = matched[len(files_out) : len(files_out) + 8]
+        result["next_range"] = None
+        result["next_cursor"] = "缩窄 glob 或换下一批文件"
+        result["remaining"] = total_matched - len(files_out)
+        result["next_paths"] = rest
+    return result
+
+
+# ---------------------------------------------------------------------------
+# read —— 带 anchor 的符号窗口，最常用的命令
+# ---------------------------------------------------------------------------
+def cmd_read(store, path, anchor=None, around=40, budget="normal") -> dict:
+    """读文件的一个窗口。
+
+    - 给 anchor：在 symbols 表精确查（大小写敏感）该符号行号 L，
+      返回 [L-2, L-2+around]（行号从 1 计，自动钳到文件边界）。
+    - 不给 anchor：从头返回前 around 行。
+    - anchor 找不到 → status=anchor_not_found + available（该文件前 12 个符号名）。
+    """
+    path = str(path or "").replace("\\", "/").lstrip("./")
+    row = store.get_file(path)
+    if row is None:
+        # 退一步：允许只给文件名/后缀
+        cand = _near_paths(store, path, limit=8)
+        exact = [c for c in cand if c.lower() == path.lower()]
+        if exact:
+            path = exact[0]
+            row = store.get_file(path)
+    if row is None:
+        return {
+            "status": "not_found",
+            "query": path,
+            "near_paths": _near_paths(store, path),
+            "cost": cost_of("", 0),
+        }
+
+    total_bytes = int(row["bytes"])
+    total_lines = int(row["lines"])
+    lang = row["lang"]
+    text = _read_text_file(store, path)
+    if text is None:
+        return {
+            "status": "not_found",
+            "query": path,
+            "near_paths": [path],
+            "reason": "文件已不在磁盘或不可读，请重新 index",
+            "cost": cost_of("", total_bytes),
+        }
+
+    lines = text.splitlines()
+    if not lines and text:
+        lines = [text]
+    total_lines = len(lines) or total_lines
+    try:
+        around = max(1, int(around))
+    except (TypeError, ValueError):
+        around = 40
+
+    anchor_used = None
+    if anchor:
+        def symbol_hits() -> tuple[list[int], str | None]:
+            exact = store.symbol_lines(path, str(anchor))
+            if exact:
+                return exact, "exact"
+            # 退一步：大小写不敏感的子串匹配（用户常记不全名字）
+            needle = str(anchor).lower()
+            fuzzy = [
+                ln
+                for name, ln in store.symbols_of(path)
+                if needle == name.lower() or needle in name.lower()
+            ]
+            return fuzzy, ("fuzzy" if fuzzy else None)
+
+        hits, anchor_used = symbol_hits()
+        if not hits:
+            # 第二道退路：anchor 可能是文档字符串里的词（如 "build(self, max_files"）。
+            # 直接在源码里找第一次出现的位置 —— 比直接判死有用得多。
+            low = str(anchor).lower()
+            for i, ln in enumerate(lines, 1):
+                if low in ln.lower():
+                    hits = [i]
+                    anchor_used = "text"
+                    break
+        if not hits:
+            avail = [n for n, _ in store.symbols_of(path)][:12]
+            syms = store.symbols_of(path)
+            # 给前几个候选附上定义行原文，用户一眼就知道该用哪个
+            choices = []
+            for name, ln in syms[:8]:
+                peek = store.preview(path, ln, 1)
+                choices.append(
+                    {"name": name, "line": ln, "text": (peek[0].strip() if peek else "")[:120]}
+                )
+            return {
+                "status": "anchor_not_found",
+                "path": path,
+                "anchor": str(anchor),
+                "available": avail,
+                "choices": choices,
+                "total_lines": total_lines,
+                "hint": "用上面 available 里的名字重试，或省掉 --anchor 从头读",
+                "cost": cost_of("", total_bytes),
+            }
+        start_line = max(1, _pick_definition_line(lines, hits) - 2)
+    else:
+        start_line = 1
+
+    budget_b = budget_bytes(budget)
+    end_line = min(total_lines, start_line + around - 1)
+
+    def slice_text(a: int, b: int) -> str:
+        chunk = lines[a - 1 : b]
+        return "\n".join(f"{i:>6}| {ln}" for i, ln in enumerate(chunk, start=a))
+
+    body = slice_text(start_line, end_line)
+    truncated = False
+    # 预算不够就继续收窄窗口，保证 body 严格不超预算
+    while utf8_len(body) > budget_b and end_line > start_line:
+        end_line -= 1
+        body = slice_text(start_line, end_line)
+        truncated = True
+    body, cut = _fit(body, budget_b)
+    truncated = truncated or cut
+
+    rest = max(0, total_lines - end_line)
+    result = {
+        "status": "ok",
+        "path": path,
+        "lang": lang,
+        "total_lines": total_lines,
+        "range": [start_line, end_line],
+        "anchor": str(anchor) if anchor else None,
+        "anchor_match": anchor_used,
+        "truncated": truncated or rest > 0,
+        "budget": str(budget),
+        "budget_bytes": budget_b,
+        "cost": cost_of(body, total_bytes),
+        "body": body,
+    }
+    if rest > 0:
+        result["next_range"] = [end_line + 1, min(total_lines, end_line + around)]
+        result["remaining_lines"] = rest
+    return result
+
+
+# ---------------------------------------------------------------------------
+# search —— 全文/符号检索，结果只回命中行附近
+# ---------------------------------------------------------------------------
+def _like_terms(query: str) -> list[str]:
+    """把查询拆成人话 token：多词用空格，引号内保持整体。"""
+    q = (query or "").strip()
+    parts = re.findall(r'"([^"]+)"|(\S+)', q)
+    terms = [a or b for a, b in parts]
+    return [t for t in terms if t]
+
+
+def _search_fts(store, terms: list[str]) -> list[tuple[str, str]]:
+    """FTS5 前缀检索，返回 [(path, snippet_context)]。失败回空表走 LIKE 兜底。"""
+    if not getattr(store, "_fts_ready", False) or not terms:
+        return []
+    match = " AND ".join(t.replace('"', "") + "*" for t in terms)
+    try:
+        rows = store.conn.execute(
+            "SELECT path FROM fts WHERE fts MATCH ? ORDER BY rank LIMIT 400", (match,)
+        ).fetchall()
+    except Exception:
+        return []
+    return [(r["path"], "") for r in rows]
+
+
+def cmd_search(store, query, budget="normal") -> dict:
+    """在文件内容 + 符号名里搜。
+
+    先走 FTS5（快），退化时用符号表 + 内容 LIKE。
+    返回逐条命中：路径、行号、命中符号名（若有）。body 里只放这些，不放整文件。
+    """
+    from .tokens import head_bytes as _hb  # 局部引用，避免名字抢眼
+
+    needle = (query or "").strip()
+    if not needle:
+        return {"status": "not_found", "query": "", "near_paths": [], "cost": cost_of("", 0)}
+
+    terms = _like_terms(needle)
+    low = needle.lower()
+    conn = store.conn
+
+    # 1) 符号名命中（便宜且最有用）
+    sym_hits: list[tuple[str, int, str]] = []
+    for r in conn.execute(
+        "SELECT path, name, line FROM symbols WHERE name LIKE ? ORDER BY path, line LIMIT 300",
+        (f"%{needle}%",),
+    ):
+        sym_hits.append((r["path"], int(r["line"]), r["name"]))
+    if not sym_hits:
+        # 拆词再试一次，别把 "incremental index" 这种查询直接判死
+        for t in terms:
+            for r in conn.execute(
+                "SELECT path, name, line FROM symbols WHERE name LIKE ? ORDER BY path, line LIMIT 120",
+                (f"%{t}%",),
+            ):
+                sym_hits.append((r["path"], int(r["line"]), r["name"]))
+
+    # 2) 全文命中（FTS 优先，退化用 LIKE + 只取命中行）
+    content_hits: list[tuple[str, int, str]] = []
+    fts_paths = [p for p, _ in _search_fts(store, terms)]
+    if fts_paths:
+        for rel in fts_paths[:120]:
+            text = _read_text_file(store, rel)
+            if not text:
+                continue
+            for i, line in enumerate(text.splitlines(), 1):
+                if low in line.lower() or all(t.lower() in line.lower() for t in terms):
+                    content_hits.append((rel, i, line.strip()[:200]))
+                    if len(content_hits) >= 200:
+                        break
+            if len(content_hits) >= 200:
+                break
+    else:
+        for r in conn.execute("SELECT path FROM files ORDER BY path LIMIT 4000"):
+            rel = r["path"]
+            text = _read_text_file(store, rel)
+            if not text:
+                continue
+            for i, line in enumerate(text.splitlines(), 1):
+                if low in line.lower():
+                    content_hits.append((rel, i, line.strip()[:200]))
+                    if len(content_hits) >= 200:
+                        break
+            if len(content_hits) >= 60:
+                break
+
+    if not sym_hits and not content_hits:
+        return {
+            "status": "not_found",
+            "query": needle,
+            "near_paths": _near_paths(store, needle),
+            "available": [],
+            "cost": cost_of("", 0),
+        }
+
+    cap = budget_bytes(budget)
+    scanned = 0
+    for p in {h[0] for h in sym_hits} | {h[0] for h in content_hits}:
+        scanned += _file_bytes(store, p)
+
+    lines: list[str] = []
+    lines.append(f"# search {needle!r}  sym_hits={len(sym_hits)} content_hits={len(content_hits)}")
+    r: list[dict] = []
+    truncated = False
+    for path, line, name in sym_hits:
+        row = f"SYM  {path}:{line}  {name}"
+        try:
+            pct = None
+        except Exception:
+            pct = None
+        if utf8_len("\n".join(lines)) + utf8_len(row) + 1 > cap:
+            truncated = True
+            break
+        lines.append(row)
+        r.append({"kind": "symbol", "path": path, "line": line, "name": name})
+    if not truncated:
+        lines.append("")
+        for path, line, snippet in content_hits:
+            row = f"TXT  {path}:{line}  {snippet}"
+            if utf8_len("\n".join(lines)) + utf8_len(row) + 1 > cap:
+                truncated = True
+                break
+            lines.append(row)
+            r.append({"kind": "text", "path": path, "line": line, "text": snippet})
+
+    body, cut = _hb("\n".join(lines), cap)
+    truncated = truncated or cut
+    result = {
+        "status": "ok",
+        "query": needle,
+        "terms": terms,
+        "results": r,
+        "sym_hits": len(sym_hits),
+        "content_hits": len(content_hits),
+        "returned": len(r),
+        "budget": str(budget),
+        "budget_bytes": cap,
+        "truncated": truncated,
+        "cost": cost_of(body, scanned),
+        "body": body,
+    }
+    if truncated:
+        result["next_cursor"] = "结果被预算裁剪；缩窄 query（加引号短语）或用 deep 预算"
+        result["next_range"] = None
+    return result
+
+
+# ---------------------------------------------------------------------------
+# dump —— 全量落盘（铁律 1 的唯一出口）
+# ---------------------------------------------------------------------------
+def cmd_dump(store, out=None, budget="normal") -> dict:
+    """把全量索引写到 out（默认 ./.repo-cartographer-map.json），只回摘要。
+
+    out 是相对路径时按 Path.cwd() 解析；目录不存在会 mkdir -p。
+    """
+    conn = store.conn
+    files = []
+    for r in conn.execute("SELECT path, lang, bytes, lines, symbols FROM files ORDER BY path"):
+        rel = r["path"]
+        files.append(
+            {
+                "path": rel,
+                "lang": r["lang"],
+                "bytes": int(r["bytes"]),
+                "lines": int(r["lines"]),
+                "symbols": [{"name": n, "line": ln} for n, ln in store.symbols_of(rel)],
+            }
+        )
+    payload = {
+        "root": str(store.root),
+        "files": files,
+        "stats": store.stats(),
+    }
+
+    if out is None:
+        out_path = Path.cwd() / ".repo-cartographer-map.json"
+    else:
+        out_path = Path(out)
+        if not out_path.is_absolute():
+            out_path = Path.cwd() / out_path
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    data = json.dumps(payload, ensure_ascii=False, indent=1)
+    out_path.write_text(data, encoding="utf-8")
+
+    total_raw = _repo_bytes(store)
+    summary = (
+        f"# dump ok\npath={out_path}\nfiles={len(files)}\n"
+        f"symbols={sum(len(f['symbols']) for f in files)}\n"
+        f"json_bytes={utf8_len(data)}\nsource_bytes={total_raw}\n"
+        f"note=全量已落盘，别把它塞进上下文"
+    )
+    body, truncated = _fit(summary, budget)
+    return {
+        "status": "ok",
+        "out": str(out_path),
+        "files": len(files),
+        "symbols": sum(len(f["symbols"]) for f in files),
+        "json_bytes": utf8_len(data),
+        "budget": str(budget),
+        "truncated": truncated,
+        "cost": cost_of(body, total_raw),
+        "body": body,
+    }
+
+
+# ---------------------------------------------------------------------------
+# deps —— 依赖图（graph.py 存在时用真解析，否则结构化退化）
+# ---------------------------------------------------------------------------
+def _resolve_candidates(raw: str, path: str, lang: str) -> list[str]:
+    """把一个 import 目标展开成仓库内候选路径（按优先级）。
+
+    第三方包要老实解析不出来 —— 宁可 resolved=None，也不许撒谎。
+    """
+    base = path.rsplit("/", 1)[0] if "/" in path else ""
+    base_parts = [p for p in base.split("/") if p]
+    stem_ext = path.rsplit(".", 1)[0] if "." in path.rsplit("/", 1)[-1] else path
+    cands: list[str] = []
+
+    def norm(parts: list[str]) -> str:
+        out: list[str] = []
+        for p in parts:
+            if p in ("", "."):
+                continue
+            if p == "..":
+                if out:
+                    out.pop()
+                continue
+            out.append(p)
+        return "/".join(out)
+
+    if raw.startswith("."):
+        # 相对 import：数前导点，1 个点 = 当前目录，2 个点 = 上一级
+        dots = len(raw) - len(raw.lstrip("."))
+        rest = raw.lstrip(".").strip()
+        up = max(0, dots - 1)
+        root_parts = base_parts[: len(base_parts) - up] if up else list(base_parts)
+        if not rest:
+            # `from . import x` / `from .. import x`：目标就是那个包本身
+            stem = norm(root_parts)
+            if stem:
+                cands.append(stem + "/__init__.py")
+                cands.append(stem + ".py")
+            return cands
+        tail = [x for x in re.split(r"[/.]", rest) if x]
+        stem = norm(root_parts + tail)
+        if stem:
+            for ext in (".py", "/__init__.py", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".vue", ".svelte"):
+                cands.append(stem + ext)
+            for idx in (".ts", ".tsx", ".js", ".jsx"):
+                cands.append(stem + "/index" + idx)
+        return cands
+
+    if lang in {"js", "jsx", "ts", "tsx", "mjs", "cjs", "vue", "svelte"}:
+        if raw.startswith("@") or raw.startswith("http") or raw.startswith("node:"):
+            return []  # 第三方 / 协议包，不猜
+        stem = norm(base_parts + [x for x in raw.split("/") if x])
+        stem = re.sub(r"\.(js|jsx|ts|tsx|mjs|cjs|vue|svelte)$", "", stem)
+        for ext in (".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".vue", ".svelte"):
+            cands.append(stem + ext)
+        for idx in (".ts", ".tsx", ".js", ".jsx"):
+            cands.append(stem + "/index" + idx)
+        return cands
+
+    if lang in {"c"}:
+        return [raw.replace("\\", "/")]
+
+    if lang in {"rs", "go"} and raw:
+        # rust `crate::a::b` / go 包路径：先试仓库内同名后缀
+        seg = raw.replace("::", "/").replace(".", "/").rsplit("/", 1)[-1]
+        if seg:
+            cands.extend([seg + ".py", seg + ".rs", seg + ".go"])
+        return cands
+
+    # 绝对 import（py / java / kt / ...）：先试仓库内顶层同名模块
+    flat = raw.replace(".", "/")
+    head = raw.split(".")[0]
+    for stem in (flat, head):
+        if not stem:
+            continue
+        for ext in (".py", "/__init__.py", ".ts", "/index.ts", ".js", "/index.js"):
+            cands.append(stem + ext)
+    return cands
+
+
+def _resolve_deps_builtin(store, path: str) -> list[dict]:
+    """没有 graph.py 时的内置解析：候选列表 + files 表命中。"""
+    row = store.get_file(path)
+    lang = row["lang"] if row else lang_of(path)
+    raws = [r["raw"] for r in store.conn.execute("SELECT raw FROM imports WHERE path = ? ORDER BY raw", (path,))]
+    out: list[dict] = []
+    for raw in raws:
+        hit = None
+        for c in _resolve_candidates(raw, path, lang):
+            if c and store.get_file(c) is not None:
+                hit = c
+                break
+        out.append({"raw": raw, "resolved": hit})
+    return out
+
+
+def cmd_deps(store, path, budget="normal") -> dict:
+    """某文件的 import 关系。graph.py 提供 resolve_imports 就用它，否则内置解析。"""
+    path = str(path or "").replace("\\", "/").lstrip("./")
+    row = store.get_file(path)
+    if row is None:
+        cand = _near_paths(store, path, limit=8)
+        for c in cand:
+            if c.lower().endswith(path.lower()) or c.lower() == path.lower():
+                path, row = c, store.get_file(c)
+                break
+    if row is None:
+        return {
+            "status": "not_found",
+            "query": path,
+            "near_paths": _near_paths(store, path),
+            "cost": cost_of("", 0),
+        }
+
+    resolved: list[dict] = []
+    try:
+        from .graph import resolve_imports
+
+        resolved = list(resolve_imports(store, path))
+    except Exception:
+        resolved = _resolve_deps_builtin(store, path)
+
+    unresolved = [d for d in resolved if not d.get("resolved")]
+    lines = [f"# deps {path}  total={len(resolved)} resolved={len(resolved) - len(unresolved)} external={len(unresolved)}"]
+    for d in resolved:
+        tgt = d.get("resolved") or "(external)"
+        lines.append(f"{d.get('raw')}  -> {tgt}")
+
+    total = _file_bytes(store, path)
+    body, truncated = _fit("\n".join(lines), budget)
+    return {
+        "status": "ok",
+        "path": path,
+        "imports": resolved,
+        "count": len(resolved),
+        "resolved_count": len(resolved) - len(unresolved),
+        "truncated": truncated,
+        "budget": str(budget),
+        "cost": cost_of(body, total),
+        "body": body,
+    }

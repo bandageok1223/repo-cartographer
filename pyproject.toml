@@ -1,0 +1,61 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "repo-cartographer"
+version = "1.0.0"
+description = "给 coding agent 用的代码库结构化回读层：增量索引 + 硬预算切片 + 可自证省了多少 token。纯标准库，零依赖。"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+authors = [{ name = "bandageok" }]
+keywords = [
+    "agent",
+    "llm",
+    "context",
+    "token-budget",
+    "codebase-index",
+    "code-search",
+    "mcp",
+    "cli",
+    "python-stdlib",
+]
+classifiers = [
+    "Development Status :: 5 - Production/Stable",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Software Development :: Libraries :: Python Modules",
+    "Topic :: Software Development :: Quality Assurance",
+    "Topic :: Text Editors :: Integrated Development Environments (IDE)",
+    "Typing :: Typed",
+]
+dependencies = []
+
+[project.optional-dependencies]
+dev = []
+
+[project.urls]
+Homepage = "https://github.com/bandageok1223/repo-cartographer"
+Repository = "https://github.com/bandageok1223/repo-cartographer"
+Issues = "https://github.com/bandageok1223/repo-cartographer/issues"
+Changelog = "https://github.com/bandageok1223/repo-cartographer/blob/main/CHANGELOG.md"
+
+[project.scripts]
+repo-cartographer = "repo_cartographer.cli:main"
+
+[tool.setuptools]
+include-package-data = false
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["repo_cartographer*"]
+exclude = ["tests*", "scripts*", "skills*"]
