@@ -386,5 +386,74 @@ class TestStoreRobustness(StoreTestBase):
         self.assertEqual(result["files"], self.n_files, "索引把 db 自己也数进去了")
 
 
+class TestDeleteClearsAllTables(StoreTestBase):
+    """删除路径必须清干净三张表：files / symbols / fts。
+
+    只清 files 不够——symbols 残留会让 search 返回已不存在的路径，
+    fts 残留会让全文搜索命中幽灵文件。对 agent 来说"信息不一致"比没有更糟：
+    它会基于一个不存在的文件做决策。
+    """
+
+    def test_all_tables_cleared_after_delete(self):
+        import sqlite3
+
+        self.build()
+        victim = "rs/core.rs"
+        self.proj.remove(victim)
+        self.build()
+
+        cx = sqlite3.connect(str(self.proj.db))
+        try:
+            in_files = cx.execute(
+                "SELECT COUNT(*) FROM files WHERE path = ?", (victim,)).fetchone()[0]
+            in_syms = cx.execute(
+                "SELECT COUNT(*) FROM symbols WHERE path = ?", (victim,)).fetchone()[0]
+            try:
+                in_fts = cx.execute(
+                    "SELECT COUNT(*) FROM fts WHERE path = ?", (victim,)).fetchone()[0]
+            except sqlite3.OperationalError:
+                self.skipTest("实现没有 fts 表")
+        finally:
+            cx.close()
+
+        self.assertEqual(in_files, 0, f"files 表残留 {victim}")
+        self.assertEqual(in_syms, 0, f"symbols 表残留 {victim}（search 会返回幽灵路径）")
+        self.assertEqual(in_fts, 0, f"fts 表残留 {victim}（全文搜索会命中已删文件）")
+
+    def test_nested_file_delete_also_clears(self):
+        """子目录里的文件删除同样要清干净——路径归一化容易在这里出错。"""
+        import sqlite3
+
+        self.proj.write("deep/nested/layer/leaf.py",
+                        'def leaf_only_symbol():\n    """只在这里。"""\n    return 1\n')
+        self.build()
+        self.proj.remove("deep/nested/layer/leaf.py")
+        self.build()
+
+        cx = sqlite3.connect(str(self.proj.db))
+        try:
+            n = cx.execute(
+                "SELECT COUNT(*) FROM symbols WHERE name = 'leaf_only_symbol'"
+            ).fetchone()[0]
+        finally:
+            cx.close()
+        self.assertEqual(n, 0, "嵌套路径的符号没清掉")
+
+    def test_search_returns_not_found_after_delete(self):
+        """删完之后搜它的独有符号，必须是 not_found，不能返回幽灵路径。"""
+        from repo_cartographer.cmd import cmd_search
+
+        self.build()
+        before = cmd_search(self.proj.store(), "compute_digest", "deep")
+        self.assertNotEqual(before.get("status"), "not_found",
+                           "前提失败：删除前应该能搜到")
+
+        self.proj.remove("rs/core.rs")
+        self.build()
+        after = cmd_search(self.proj.store(), "compute_digest", "deep")
+        self.assertEqual(after.get("status"), "not_found",
+                         "删了文件却还能搜到它的符号")
+
+
 if __name__ == "__main__":
     unittest.main()
