@@ -630,29 +630,36 @@ def cmd_search(store, query, budget="normal") -> dict:
     # 2) 全文命中（FTS 优先，退化用 LIKE + 只取命中行）
     content_hits: list[tuple[str, int, str]] = []
     fts_paths = [p for p, _ in _search_fts(store, terms)]
+
+    # 单文件命中上限：不设上限时，一个测试文件能吃掉全部命中份额
+    # （实测 tests/test_tokens.py 独占 12 条，把真正的实现挤出了预算）。
+    # 每文件最多留 PER_FILE 条，保证结果在文件之间分摊。
+    PER_FILE = 3
+
+    def _collect(rel: str, wanted: int) -> int:
+        """把 rel 里的命中追加进 content_hits，返回实际收集条数。"""
+        text = _read_text_file(store, rel)
+        if not text:
+            return 0
+        got = 0
+        for i, line in enumerate(text.splitlines(), 1):
+            if got >= wanted or len(content_hits) >= 200:
+                break
+            hit = low in line.lower() if not terms else (
+                all(t.lower() in line.lower() for t in terms))
+            if hit:
+                content_hits.append((rel, i, line.strip()[:200]))
+                got += 1
+        return got
+
     if fts_paths:
         for rel in fts_paths[:120]:
-            text = _read_text_file(store, rel)
-            if not text:
-                continue
-            for i, line in enumerate(text.splitlines(), 1):
-                if low in line.lower() or all(t.lower() in line.lower() for t in terms):
-                    content_hits.append((rel, i, line.strip()[:200]))
-                    if len(content_hits) >= 200:
-                        break
+            _collect(rel, PER_FILE)
             if len(content_hits) >= 200:
                 break
     else:
         for r in conn.execute("SELECT path FROM files ORDER BY path LIMIT 4000"):
-            rel = r["path"]
-            text = _read_text_file(store, rel)
-            if not text:
-                continue
-            for i, line in enumerate(text.splitlines(), 1):
-                if low in line.lower():
-                    content_hits.append((rel, i, line.strip()[:200]))
-                    if len(content_hits) >= 200:
-                        break
+            _collect(r["path"], PER_FILE)
             if len(content_hits) >= 60:
                 break
 
@@ -664,6 +671,23 @@ def cmd_search(store, query, budget="normal") -> dict:
             "available": [],
             "cost": cost_of("", 0),
         }
+
+    # 排序：实现优先于测试，测试优先于文档。
+    # 理由：搜一个函数名时，用户想看到的是它的定义，不是 30 处调用它的断言。
+    def _rank(item: tuple) -> tuple[int, str, int]:
+        path = item[0]
+        lower = path.lower()
+        if (lower.startswith("tests/") or "/tests/" in lower
+                or "/test_" in lower or lower.startswith("test_")):
+            tier = 2
+        elif lower.endswith((".md", ".txt", ".rst")):
+            tier = 3
+        else:
+            tier = 1
+        return (tier, path, int(item[1]))
+
+    sym_hits.sort(key=_rank)
+    content_hits.sort(key=_rank)
 
     cap = budget_bytes(budget)
     scanned = 0
