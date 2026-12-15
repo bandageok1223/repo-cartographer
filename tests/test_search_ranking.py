@@ -16,6 +16,25 @@ from repo_cartographer import cmd
 from tests import fixtures
 
 
+def hit_paths(res: dict) -> list[str]:
+    """从任意输出模式里取出命中路径，保持顺序。
+
+    两种模式都要能验证排序契约：
+      - plain 模式：results 为空，数据在 body 的 `path:line:内容` 行里
+      - structured 模式：results 承载数据
+    测试不该关心当前是哪种模式，只关心顺序对不对。
+    """
+    rows = res.get("results") or []
+    if rows:
+        return [r["path"] for r in rows]
+    out = []
+    for line in (res.get("body") or "").splitlines():
+        if not line or line.count(":") < 2:
+            continue
+        out.append(line.split(":", 1)[0])
+    return out
+
+
 class SearchRankingTest(unittest.TestCase):
     def setUp(self) -> None:
         # 实现文件里定义一次，测试文件里大量调用
@@ -56,7 +75,7 @@ class SearchRankingTest(unittest.TestCase):
     def test_implementation_ranks_before_tests(self):
         """实现文件的命中必须排在测试文件之前。"""
         res = cmd.cmd_search(self.store, "compute", "normal")
-        paths = [r["path"] for r in res.get("results", [])]
+        paths = hit_paths(res)
         self.assertIn("src/target.py", paths, f"实现文件根本没出现: {paths}")
         impl_at = paths.index("src/target.py")
         test_at = paths.index("tests/test_target.py") if "tests/test_target.py" in paths else 10**6
@@ -69,8 +88,8 @@ class SearchRankingTest(unittest.TestCase):
         """单文件命中数不能无限膨胀到吃满预算。"""
         res = cmd.cmd_search(self.store, "compute", "normal")
         per_file: dict[str, int] = {}
-        for r in res.get("results", []):
-            per_file[r["path"]] = per_file.get(r["path"], 0) + 1
+        for p in hit_paths(res):
+            per_file[p] = per_file.get(p, 0) + 1
         worst = max(per_file.values()) if per_file else 0
         self.assertLessEqual(
             worst, 5,

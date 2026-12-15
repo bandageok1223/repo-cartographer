@@ -314,50 +314,66 @@ def cmd_map(store, budget="normal", top=25) -> dict:
         used[0] += need
         return True
 
-    push(f"# repo map  {store.root}")
+    # ------------------------------------------------------------------
+    # 按仓库规模自适应（针对实测「map 在小仓库比 ls -R 亏 109%」的修复）
+    #
+    # 小仓库的病根：三张小节（dirs / 符号最多 / 最大）说的是同一批文件，
+    # 而读者看一眼目录名就懂了。固定骨架 297 tok 里有相当部分是空行和标题。
+    #
+    # 阈值 50：ls -R 约 6 tok/文件，map 固定开销约 297 tok，
+    #         297 / 6 ≈ 50 —— 低于这个数聚合信息买不回来。
+    # ------------------------------------------------------------------
+    SMALL = 50
+
+    # 路径行对 agent 无意义：它知道自己把 --root 指到哪儿了。
     push(f"files={n_files} symbols={n_syms} bytes={total_bytes}")
     push("langs: " + ", ".join(f"{k}:{v}" for k, v in langs.items()))
 
     dirs_shown = 0
-    if push("") and push("## dirs (by bytes)"):
+    if n_files < SMALL:
+        # 小仓库：只回顶层目录名+文件数，一行一个，不排版、不加小标题。
+        # 目标 < 150 tok，对齐 `ls` 的心智模型。
         for d in dir_rows:
-            row = f"{d['path']:<32} files={d['files']:<5} symbols={d['symbols']:<6} bytes={d['bytes']}"
-            if not push(row):
-                rest = len(dir_rows) - dirs_shown
-                if rest > 0:
-                    push(f"... (+{rest} more dirs；用 dump 拿全量)")
+            if not push(f"{d['path']} {d['files']}"):
                 break
             dirs_shown += 1
+    else:
+        if push("") and push("## dirs (by bytes)"):
+            for d in dir_rows:
+                row = (f"{d['path']:<32} files={d['files']:<5} "
+                       f"symbols={d['symbols']:<6} bytes={d['bytes']}")
+                if not push(row):
+                    rest = len(dir_rows) - dirs_shown
+                    if rest > 0:
+                        push(f"... (+{rest} more dirs；用 dump 拿全量)")
+                    break
+                dirs_shown += 1
 
-    # 下面两个小节只有在预算还有余量时才出现
-    if push("") and push("## 符号最多的文件"):
-        for r in top_rows:
-            push(f"{r['path']}  [{r['lang']}] lines={r['lines']} symbols={r['symbols']} bytes={r['bytes']}")
-
-    if push("") and push("## 最大的文件"):
-        for r in big_rows:
-            push(f"{r['path']}  bytes={r['bytes']} lines={r['lines']} symbols={r['symbols']}")
-
-    tail = "hint: 全量清单不进上下文（`dump --out map.json` 落盘）；单文件细节用 `read --anchor`。"
-    if not push(tail):
-        push("hint: 全量走 dump，细节走 read --anchor。")
+        # 只保留一节：按符号数排，顺带把 bytes/lines 一起给。
+        # 旧实现里「符号最多」和「最大」两张表在大仓库上是两个视角，
+        # 但同一批文件重复出现两次，性价比不划算。
+        if push("") and push("## 热点文件"):
+            for r in top_rows:
+                push(f"{r['path']}  [{r['lang']}] lines={r['lines']} "
+                     f"symbols={r['symbols']} bytes={r['bytes']}")
 
     raw = "\n".join(lines)
     body, truncated = _fit(raw, budget)
+    # 元数据同样进上下文，别把 body 里已有的东西再写一遍。
+    # root 是冗余的（agent 自己传的 --root）；
+    # langs/dirs 的结构化副本只在需要机器处理时才给。
     result = {
         "status": "ok",
-        "root": str(store.root),
-        "files": n_files,
-        "symbols": n_syms,
-        "bytes_raw_repo": total_bytes,
-        "langs": langs,
-        "dirs": dir_rows[: max(1, dirs_shown)],
-        "budget": str(budget),
-        "budget_bytes": cap,
         "truncated": truncated,
         "cost": cost_of(body, total_bytes),
         "body": body,
     }
+    if n_files >= SMALL and budget != "tiny":
+        # 大仓库 + 非 tiny 预算才带结构化副本：
+        # 它可以被机器按 langs 过滤、按 dirs 排序，但在 tiny 档下
+        # 它与 body 内容一字不差地重复，实测多花 1000+ B。
+        result["langs"] = langs
+        result["dirs"] = dir_rows[: max(1, dirs_shown)]
     if truncated:
         result["next_cursor"] = "本回复被预算裁剪；`dump --out map.json` 拿全量，或换 --budget deep"
         result["next_range"] = None
@@ -694,47 +710,83 @@ def cmd_search(store, query, budget="normal") -> dict:
     for p in {h[0] for h in sym_hits} | {h[0] for h in content_hits}:
         scanned += _file_bytes(store, p)
 
-    lines: list[str] = []
-    lines.append(f"# search {needle!r}  sym_hits={len(sym_hits)} content_hits={len(content_hits)}")
+    # ------------------------------------------------------------------
+    # 输出自适应（针对实测「search 比 grep 亏 46%」的修复）
+    #
+    # 旧实现在 body 和 results 里把同一批命中写了两遍：
+    # body 604B + results 907B，双写成本约 3 倍，而 body 本身只有 151 tok。
+    # 谁都用不到两份——人看 body 时 results 是废的，agent 看 results 时 body 是废的。
+    #
+    # 新策略：预算应先装信息，不该装格式。
+    #   - 命中少、纯文本装得下 → 裸模式：只回文本行，results 留空
+    #   - 命中多、结构化才划算 → 结构模式：results 承载数据，body 只留摘要行
+    # 控制字段（status/cost/truncated）两种模式都给，因为那是控制流不是数据。
+    # ------------------------------------------------------------------
+    PLAIN_HEAD = f"# search {needle!r}  sym_hits={len(sym_hits)} content_hits={len(content_hits)}"
+    # 裸模式直接对齐 `grep -rn` 的形态：`path:line:内容`，不加前缀、不加标题。
+    # 实测 grep 只花 467B/116tok 就能给出同样 6 条命中；
+    # 我们的 SYM/TXT 前缀和标题行纯属自找的开销——它们只是分类标签，
+    # 而"符号命中"和"文本命中"在行内容上本来就分得清。
+    plain_rows: list[str] = [f"{p}:{ln}:{nm}" for p, ln, nm in sym_hits]
+    plain_rows += [f"{p}:{ln}:{s}" for p, ln, s in content_hits]
+    plain_text = "\n".join(plain_rows)
+
+    # 预留 12% 给结构化字段本身，别让骨架把预算吃满
+    plain_fits = utf8_len(plain_text) <= int(cap * 0.88)
+
     r: list[dict] = []
     truncated = False
-    for path, line, name in sym_hits:
-        row = f"SYM  {path}:{line}  {name}"
-        try:
-            pct = None
-        except Exception:
-            pct = None
-        if utf8_len("\n".join(lines)) + utf8_len(row) + 1 > cap:
-            truncated = True
-            break
-        lines.append(row)
-        r.append({"kind": "symbol", "path": path, "line": line, "name": name})
-    if not truncated:
-        lines.append("")
-        for path, line, snippet in content_hits:
-            row = f"TXT  {path}:{line}  {snippet}"
+
+    if plain_fits:
+        # 裸模式：文本即数据。results 必须真的为空——
+        # 只是"不打印"没用，dict 最终会被整体序列化发出去，
+        # 留着等于换个地方付同样的钱。
+        mode = "plain"
+        body, cut = _hb(plain_text, cap)
+        truncated = cut
+        r = []
+    else:
+        # 结构模式：body 只留摘要，数据在 results 里
+        mode = "structured"
+        lines = [PLAIN_HEAD]
+        for path, line, name in sym_hits:
+            row = f"SYM  {path}:{line}  {name}"
             if utf8_len("\n".join(lines)) + utf8_len(row) + 1 > cap:
                 truncated = True
                 break
             lines.append(row)
-            r.append({"kind": "text", "path": path, "line": line, "text": snippet})
+            r.append({"kind": "symbol", "path": path, "line": line, "name": name})
+        if not truncated and content_hits:
+            lines.append("")
+            for path, line, snippet in content_hits:
+                row = f"TXT  {path}:{line}  {snippet}"
+                if utf8_len("\n".join(lines)) + utf8_len(row) + 1 > cap:
+                    truncated = True
+                    break
+                lines.append(row)
+                r.append({"kind": "text", "path": path, "line": line, "text": snippet})
+        body, cut = _hb("\n".join(lines), cap)
+        truncated = truncated or cut
 
-    body, cut = _hb("\n".join(lines), cap)
-    truncated = truncated or cut
     result = {
         "status": "ok",
         "query": needle,
-        "terms": terms,
-        "results": r,
-        "sym_hits": len(sym_hits),
-        "content_hits": len(content_hits),
-        "returned": len(r),
-        "budget": str(budget),
-        "budget_bytes": cap,
+        "mode": mode,
         "truncated": truncated,
         "cost": cost_of(body, scanned),
         "body": body,
     }
+    # 元数据也要花钱：整个 dict 会被 MCP 序列化后进上下文。
+    # 只在需要的时候带冗余字段——裸模式下 results 为空，
+    # sym_hits/content_hits/returned 三个计数器没有一个能帮调用方做决策。
+    if mode != "plain":
+        result["results"] = r
+        result["terms"] = terms
+        result["sym_hits"] = len(sym_hits)
+        result["content_hits"] = len(content_hits)
+        result["returned"] = len(r)
+        result["budget"] = str(budget)
+        result["budget_bytes"] = cap
     if truncated:
         result["next_cursor"] = "结果被预算裁剪；缩窄 query（加引号短语）或用 deep 预算"
         result["next_range"] = None
