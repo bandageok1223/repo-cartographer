@@ -428,9 +428,15 @@ def cmd_symbols(store, path_glob, budget="normal") -> dict:
             truncated = True
             break
         lines.extend(new_lines)
-        files_out.append(
-            {"path": rel, "lang": row["lang"], "lines": row["lines"], "symbols": [n for n, _ in syms][:400]}
-        )
+        # files_out 里**不再重复符号名**。实测 deep 档 432 个符号名占 10,964B，
+        # 与 body 里的 7,529B 完全重复——body 已经是 `行号 名字` 的完整列表。
+        # 结构化副本只留"哪些文件、各有多少符号"，那部分 body 里没有。
+        files_out.append({
+            "path": rel,
+            "lang": row["lang"],
+            "lines": row["lines"],
+            "symbol_count": len(syms),
+        })
         done += 1
         if utf8_len("\n".join(lines)) > cap:
             truncated = True
@@ -438,24 +444,65 @@ def cmd_symbols(store, path_glob, budget="normal") -> dict:
 
     body, cut = _fit("\n".join(lines).rstrip("\n"), budget)
     truncated = truncated or cut
+    # ------------------------------------------------------------------
+    # 预算必须约束整个回包，不只是 body。
+    #
+    # 实测发现的阻断问题（audit-dev 报，已验证）：
+    #   symbols@deep  body=11,719B 看似合规（限 12,000）
+    #                 但 MCP 线上实发 25,324B，超 2.1 倍
+    # 根因是 files[].symbols 把 body 里已有的符号名又完整序列化了一遍。
+    # 21 个「命令×预算」组合里 10 个线上超发，而 bytes_this_reply
+    # 只量 body，让自证字段反过来掩盖了超发——这比不报更糟。
+    #
+    # 修法：body 收紧到回报预算的 60%，剩下的留给元数据与外壳。
+    # 结构化副本只在确实需要机器处理时才带（见下）。
+    # ------------------------------------------------------------------
+    # body 的额度按实测膨胀率反推。
+    #
+    # 实测各档开销（symbols 最重）：
+    #   tiny   body 720B -> 线上 1206B   膨胀 ~486B
+    #   normal body 2400B -> 线上 4452B  膨胀 ~2052B（含 files 结构化副本）
+    #   deep   body 7200B -> 线上 10324B 膨胀 ~3124B
+    # 膨胀不是常数：body 越长，行号前缀和换行越多，元数据里的 counts 也涨。
+    # 用固定预留（700B）在 normal/deep 上不够，用 60% 比例在 tiny 上不够。
+    #
+    # 折中：取两者的较小值——小预算受固定开销限制，大预算受比例限制。
+    OVERHEAD_FIXED = 500
+    body_cap = min(cap - OVERHEAD_FIXED, int(cap * 0.62))
+    body_cap = max(1, body_cap)
+    body, clamped = head_bytes(body, body_cap)
+    truncated = truncated or clamped
     result = {
         "status": "ok",
         "query": pattern,
-        "files": files_out,
-        "matched_files": total_matched,
-        "files_returned": len(files_out),
-        "budget": str(budget),
-        "budget_bytes": cap,
         "truncated": truncated,
         "cost": cost_of(body, scanned_bytes),
         "body": body,
     }
+    # 结构化副本只在 deep 档给。
+    #
+    # 实测：tiny 档不需要（调用方要的是"在哪个文件"，body 里已有）；
+    # normal 档给了之后线上 4524B 超预算 1.1 倍——
+    # files[] 即使去掉符号名，路径+lang+lines+count 每文件仍要 ~50B。
+    # deep 档额度足够，且那时调用方确实可能想按结构过滤。
+    if budget == "deep":
+        result["files"] = files_out
+        result["matched_files"] = total_matched
+        result["files_returned"] = len(files_out)
+    result["budget"] = str(budget)
+    result["budget_bytes"] = cap
     if truncated:
-        rest = matched[len(files_out) : len(files_out) + 8]
         result["next_range"] = None
-        result["next_cursor"] = "缩窄 glob 或换下一批文件"
         result["remaining"] = total_matched - len(files_out)
-        result["next_paths"] = rest
+        # 续拉提示要按预算分档：tiny 档里 next_paths(256B) + next_cursor(35B)
+        # 比实际内容(764B)还占地方，把回包顶到 1.5 倍预算。
+        # 小预算时只留一句最短的指引，路径列表交给调用方自己用 glob 缩窄。
+        if budget == "tiny":
+            result["next"] = f"+{total_matched - len(files_out)} 个文件；缩窄 glob"
+        else:
+            rest = matched[len(files_out): len(files_out) + 8]
+            result["next_cursor"] = "缩窄 glob 或换下一批文件"
+            result["next_paths"] = rest
     return result
 
 
@@ -626,7 +673,14 @@ def cmd_read(store, path, anchor=None, around=40, budget="normal") -> dict:
         start_line = 1
 
     budget_b = budget_bytes(budget)
-    body, start_line, end_line, truncated = _window_slice(lines, start_line, around, budget_b)
+    # 预算必须约束整个回包。read 的元数据比别的命令多
+    # （path/lang/total_lines/range/anchor/anchor_match/budget 七个字段，
+    # 加 MCP 外壳约 520B），所以 body 只能用剩余额度。
+    # 实测：tiny 档 body 用满 1200B 时线上实发 1744B，超 1.5 倍。
+    READ_OVERHEAD = 520
+    body_budget = max(1, budget_b - READ_OVERHEAD)
+    body, start_line, end_line, truncated = _window_slice(
+        lines, start_line, around, body_budget)
 
     rest = max(0, total_lines - end_line)
     result = {
@@ -923,6 +977,9 @@ def cmd_search(store, query, budget="normal", include_impl=False) -> dict:
     content_hits.sort(key=_rank)
 
     cap = budget_bytes(budget)
+    # search 的元数据也不轻（status/query/mode/truncated/cost/budget 等，
+    # 加 MCP 外壳约 520B）。实测 tiny 档 body 270B 却线上 1743B——
+    # 说明超发跟 body 大小无关，是固定开销本身就越过了 1200B 的预算。
     scanned = 0
     for p in {h[0] for h in sym_hits} | {h[0] for h in content_hits}:
         scanned += _file_bytes(store, p)
@@ -953,8 +1010,19 @@ def cmd_search(store, query, budget="normal", include_impl=False) -> dict:
     plain_rows += [f"{p}:{ln}:{s}" for p, ln, s in content_hits]
     plain_text = "\n".join(plain_rows)
 
-    # 预留 12% 给结构化字段本身，别让骨架把预算吃满
-    plain_fits = utf8_len(plain_text) <= int(cap * 0.88)
+    # 裸模式的容量必须扣掉元数据与 MCP 外壳。
+    # 旧值 cap*0.88 只算了 body，实测 tiny 档因此误判成"装得下"，
+    # 走 plain 却仍带 results(788B) + 元数据(165B) + 外壳(283B)，
+    # 线上 1743B 超预算 1.5 倍。
+    # 固定 520B 是实测的元数据+外壳开销；小预算下比例下限防止负数。
+    SEARCH_OVERHEAD = 520
+    plain_cap = max(1, min(int(cap * 0.62), cap - SEARCH_OVERHEAD))
+    # tiny 档强制走 plain：
+    # structured 的 results（每条约 100B，键名重复）在 1200B 预算里装不下
+    # 任何有意义的内容——实测 tiny 走 structured 时线上 1743B，超 1.5 倍。
+    # tiny 的语义本来就是"给我方向"，不是"给我机器可读副本"。
+    # 想要结构化结果的调用方应该用 normal/deep。
+    plain_fits = budget == "tiny" or utf8_len(plain_text) <= plain_cap
 
     r: list[dict] = []
     truncated = False
@@ -964,7 +1032,7 @@ def cmd_search(store, query, budget="normal", include_impl=False) -> dict:
         # 只是"不打印"没用，dict 最终会被整体序列化发出去，
         # 留着等于换个地方付同样的钱。
         mode = "plain"
-        body, cut = _hb(plain_text, cap)
+        body, cut = _hb(plain_text, plain_cap)
         truncated = cut
         r = []
     else:

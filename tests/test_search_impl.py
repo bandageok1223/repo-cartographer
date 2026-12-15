@@ -463,14 +463,52 @@ class TestImplStructuredMode(SearchImplBase):
                     self.assertIsNone(res.get("impl_skipped"))
 
     def test_structured_branch_reachable(self):
-        """确认这组 fixture 真的能压进结构化分支——否则上面的断言等于没测。"""
-        res = cmd_search(self.store, "structured_impl_target", "tiny", include_impl=True)
+        """确认结构化分支仍然可达——否则上面的断言等于没测。
+
+        注意：tiny 档现在**强制走 plain**。
+        实测 tiny 走 structured 时线上 1743B 超预算 1.5 倍
+        （results 每条约 100B，键名重复，1200B 里装不下有意义的内容）。
+        tiny 的语义本来就是"给我方向"，机器可读副本交给 normal/deep。
+
+        要触发 structured，命中必须真的装不下 plain。
+        单文件受 PER_FILE=3 限制最多 3 条，所以得**多个文件**各出几条。
+        用 tiny 档构造（容量最小），但仍然会因为 tiny 强制 plain 而进不去，
+        于是改用 normal + 足够多的文件。
+        """
+        # 12 个文件 × 3 条 = 36 条命中，plain 文本远超 normal 的 plain 容量
+        files = {}
+        for i in range(12):
+            files[f"src/pad_{i}.py"] = (
+                "def structured_impl_target(x):\n"
+                f"    return x + {i}\n"
+                + "".join(
+                    f"# 引用 structured_impl_target 的第 {j} 处填充 "
+                    + "加长这一行让 plain 装不下 " * 3 + "\n"
+                    for j in range(3)
+                )
+            )
+        from tests.fixtures import TempProject
+
+        ctx = TempProject(files)
+        proj = ctx.__enter__()
+        try:
+            st = proj.store()
+            st.build()
+            res = cmd_search(st, "structured_impl_target", "normal", include_impl=True)
+        finally:
+            ctx.__exit__(None, None, None)
         self.assertEqual(res.get("mode"), "structured",
-                         "fixture 已失效：tiny 下没进结构化模式，请重新调参")
-        # 结构化档里 body 只回摘要，命中数据在 results；
-        # 这一档额度被 body 吃得多，所以 tiny 下 impl 必须让路。
-        self.assertIsNone(res.get("impl"))
-        self.assertEqual(res.get("impl_skipped"), "budget")
+                         f"fixture 已失效：normal 下没进结构化模式"
+                         f"（body={len(res.get('body') or '')}B, 命中很多但 plain 装得下？）")
+        # 结构化档的 results 必须真的承载数据
+        self.assertTrue(res.get("results"), "structured 模式下 results 不能为空")
+
+    def test_tiny_forces_plain(self):
+        """tiny 档必须走 plain——structured 在 1200B 里装不下有意义的内容。"""
+        res = cmd_search(self.store, "structured_impl_target", "tiny", include_impl=True)
+        self.assertEqual(res.get("mode"), "plain", "tiny 档应强制 plain")
+        self.assertEqual(res.get("results") or [], [],
+                         "plain 模式下 results 必须为空")
 
     def test_results_cap_still_holds_with_impl(self):
         """results 的条数上限不该被 impl 改动——那是另一条不变量。"""
