@@ -452,13 +452,13 @@ def cmd_symbols(store, path_glob, budget="normal") -> dict:
 # ---------------------------------------------------------------------------
 # read —— 带 anchor 的符号窗口，最常用的命令
 # ---------------------------------------------------------------------------
-def cmd_read(store, path, anchor=None, around=40, budget="normal") -> dict:
-    """读文件的一个窗口。
 
-    - 给 anchor：在 symbols 表精确查（大小写敏感）该符号行号 L，
-      返回 [L-2, L-2+around]（行号从 1 计，自动钳到文件边界）。
-    - 不给 anchor：从头返回前 around 行。
-    - anchor 找不到 → status=anchor_not_found + available（该文件前 12 个符号名）。
+def _file_body(store, path: str):
+    """取一个已入库文件的原始文本与元信息，返回 (info, error)。
+
+    这是 cmd_read 和「search 附带 impl」共用的入口：路径容错、磁盘读、
+    sqlite 行信息只在这里判一次，两处不许各写一套。
+    error 非空时 info 是可直接返回给调用方的失败 dict。
     """
     path = str(path or "").replace("\\", "/").lstrip("./")
     row = store.get_file(path)
@@ -470,7 +470,7 @@ def cmd_read(store, path, anchor=None, around=40, budget="normal") -> dict:
             path = exact[0]
             row = store.get_file(path)
     if row is None:
-        return {
+        return None, {
             "status": "not_found",
             "query": path,
             "near_paths": _near_paths(store, path),
@@ -478,11 +478,9 @@ def cmd_read(store, path, anchor=None, around=40, budget="normal") -> dict:
         }
 
     total_bytes = int(row["bytes"])
-    total_lines = int(row["lines"])
-    lang = row["lang"]
     text = _read_text_file(store, path)
     if text is None:
-        return {
+        return None, {
             "status": "not_found",
             "query": path,
             "near_paths": [path],
@@ -493,7 +491,56 @@ def cmd_read(store, path, anchor=None, around=40, budget="normal") -> dict:
     lines = text.splitlines()
     if not lines and text:
         lines = [text]
-    total_lines = len(lines) or total_lines
+    info = {
+        "path": path,
+        "lang": row["lang"],
+        "total_bytes": total_bytes,
+        "total_lines": len(lines) or int(row["lines"]),
+        "lines": lines,
+    }
+    return info, None
+
+
+def _window_slice(lines: list[str], start_line: int, around: int, budget_b: int) -> tuple[str, int, int, bool]:
+    """从 start_line 起切窗口，并按字节预算收窄，返回 (body, start, end, truncated)。
+
+    预算不足时是「逐行收窄」而不是直接按字节砍——砍在半个函数中间
+    比少给几行更难用。收窄到只剩一行还超预算，才交给 head_bytes 硬裁。
+    """
+    total_lines = len(lines)
+    end_line = min(total_lines, start_line + around - 1)
+
+    def slice_text(a: int, b: int) -> str:
+        chunk = lines[a - 1 : b]
+        return "\n".join(f"{i:>6}| {ln}" for i, ln in enumerate(chunk, start=a))
+
+    body = slice_text(start_line, end_line)
+    truncated = False
+    # 预算不够就继续收窄窗口，保证 body 严格不超预算
+    while utf8_len(body) > budget_b and end_line > start_line:
+        end_line -= 1
+        body = slice_text(start_line, end_line)
+        truncated = True
+    body, cut = _fit(body, budget_b)
+    return body, start_line, end_line, (truncated or cut)
+
+
+def cmd_read(store, path, anchor=None, around=40, budget="normal") -> dict:
+    """读文件的一个窗口。
+
+    - 给 anchor：在 symbols 表精确查（大小写敏感）该符号行号 L，
+      返回 [L-2, L-2+around]（行号从 1 计，自动钳到文件边界）。
+    - 不给 anchor：从头返回前 around 行。
+    - anchor 找不到 → status=anchor_not_found + available（该文件前 12 个符号名）。
+    """
+    info, error = _file_body(store, path)
+    if error is not None:
+        return error
+    path = info["path"]
+    lang = info["lang"]
+    total_bytes = info["total_bytes"]
+    total_lines = info["total_lines"]
+    lines = info["lines"]
     try:
         around = max(1, int(around))
     except (TypeError, ValueError):
@@ -549,21 +596,7 @@ def cmd_read(store, path, anchor=None, around=40, budget="normal") -> dict:
         start_line = 1
 
     budget_b = budget_bytes(budget)
-    end_line = min(total_lines, start_line + around - 1)
-
-    def slice_text(a: int, b: int) -> str:
-        chunk = lines[a - 1 : b]
-        return "\n".join(f"{i:>6}| {ln}" for i, ln in enumerate(chunk, start=a))
-
-    body = slice_text(start_line, end_line)
-    truncated = False
-    # 预算不够就继续收窄窗口，保证 body 严格不超预算
-    while utf8_len(body) > budget_b and end_line > start_line:
-        end_line -= 1
-        body = slice_text(start_line, end_line)
-        truncated = True
-    body, cut = _fit(body, budget_b)
-    truncated = truncated or cut
+    body, start_line, end_line, truncated = _window_slice(lines, start_line, around, budget_b)
 
     rest = max(0, total_lines - end_line)
     result = {
@@ -746,27 +779,49 @@ def cmd_search(store, query, budget="normal") -> dict:
         truncated = cut
         r = []
     else:
-        # 结构模式：body 只留摘要，数据在 results 里
+        # 结构模式：results 承载全部数据，body 只留一行摘要。
+        #
+        # 实测这一档原来仍在双写：cmd_map 命中 18 条时
+        # body 1129B + results 1713B = 2842B，同一批命中写了两遍。
+        # 裸模式已经修过，这一档漏了。
+        #
+        # 为什么这一档必须保留结构：命中多、可能被截断，
+        # 调用方需要能机器遍历的 results 来决定下一步。
+        # 但既然 results 里已经有完整数据，body 就不该再渲染一遍。
         mode = "structured"
         lines = [PLAIN_HEAD]
         for path, line, name in sym_hits:
-            row = f"SYM  {path}:{line}  {name}"
-            if utf8_len("\n".join(lines)) + utf8_len(row) + 1 > cap:
-                truncated = True
-                break
-            lines.append(row)
             r.append({"kind": "symbol", "path": path, "line": line, "name": name})
-        if not truncated and content_hits:
-            lines.append("")
-            for path, line, snippet in content_hits:
-                row = f"TXT  {path}:{line}  {snippet}"
-                if utf8_len("\n".join(lines)) + utf8_len(row) + 1 > cap:
-                    truncated = True
-                    break
-                lines.append(row)
-                r.append({"kind": "text", "path": path, "line": line, "text": snippet})
+        for path, line, snippet in content_hits:
+            r.append({"kind": "text", "path": path, "line": line, "text": snippet})
+
+        # 条数上限：结构化记录每条约 128B，其中键名 kind/path/line/text
+        # 占了大头（19 条 = 2434B，键名重复 19 次）。
+        # tiny 预算的本意是"给我方向"，不是"给我全部"——
+        # 给 19 条完整记录既撑预算，又淹没真正的命中。
+        # 按预算档给上限，超出部分用计数说明，让调用方自己决定要不要加预算再来。
+        MAX_REC = {"tiny": 8, "normal": 24, "deep": 80}.get(str(budget), 24)
+        overflow = 0
+        if len(r) > MAX_REC:
+            overflow = len(r) - MAX_REC
+            r = r[:MAX_REC]
+
+        # body 只回摘要行 + 前几条最关键定位，避免与 results 重复。
+        # 取前 3 条符号命中即可让人扫一眼知道方向。
+        for rec in r[:3]:
+            if rec["kind"] == "symbol":
+                lines.append(f"{rec['path']}:{rec['line']}:{rec['name']}")
+            else:
+                lines.append(f"{rec['path']}:{rec['line']}:{rec['text']}")
+        shown = len(r)
+        if len(r) > 3:
+            lines.append(f"... 共 {shown} 条在 results")
+        if overflow:
+            lines.append(f"... 另有 {overflow} 条未列出（换 deep 预算或缩窄 query）")
         body, cut = _hb("\n".join(lines), cap)
-        truncated = truncated or cut
+        # structured 模式下 truncated 的语义是"结果被预算拦了"，
+        # 由 results 的长度决定，而不是 body 的裁剪。
+        truncated = cut or bool(overflow)
 
     result = {
         "status": "ok",
