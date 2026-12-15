@@ -211,17 +211,52 @@ repo-cartographer --root ./my-project read src/server.ts --line 257 --around 40
 repo-cartographer --root ./my-project search "createServer" --budget tiny
 ```
 
-路径、符号名、行内容三路匹配。**这是 grep 的前置筛选，不是替代**：命中的是"这里可能有"，精确定位仍然交给 grep。
+路径、符号名、行内容三路匹配。输出**自动选形态**：
+
+- 纯文本装得下 → `mode: "plain"`，直接回 `path:line:内容`（对齐 grep，最省）
+- 装不下 → `mode: "structured"`，`results` 数组承载数据，`body` 只留摘要
 
 ```json
 {
-  "query": "createServer",
-  "hits": [
-    {"path": "src/server.ts", "line": 812, "kind": "symbol", "text": "export function createServer("}
-  ],
-  "cost": {"bytes_raw": 16218, "tokens_this_reply": 143, "saving_pct": 99.1}
+  "status": "ok",
+  "mode": "plain",
+  "cost": {"bytes_raw": 49144, "tokens_this_reply": 60, "saving_pct": 99.52},
+  "body": "src/server.ts:812:export function createServer("
 }
 ```
+
+#### `--include-impl`：一次往返拿到实现
+
+知道符号名、又要看实现时，平时得两次调用（`search` 定位 + `read --anchor` 切片）。
+加这个开关，命中收敛时直接把实现带回来，**省掉一次往返**。
+
+触发判据是**符号精确定义唯一**——不是“命中只落在一个文件”。调用点散落在十几个文件无所谓，
+只要全文只有一处 `def budget_bytes`，答案就是唯一的。
+
+```json
+{
+  "impl": {
+    "path": "repo_cartographer/cmd.py",
+    "symbol": "budget_bytes",
+    "range": [39, 48],
+    "tokens": 109
+  },
+  "impl_skipped": null
+}
+```
+
+不带时 `impl: null`，`impl_skipped` 说明原因：
+`multi_file`（多文件都有同名定义）/ `no_symbol_match`（query 只是子串）/ `budget`（放不下）。
+
+**实测**（三个常用查询，真实 MCP 协议）：
+
+| 路线 | tokens |
+|---|---|
+| `search` + `read --anchor`（两次往返） | 3,400 |
+| `search --include-impl`（一次往返） | **2,259** |
+| 节省 | **33.6%** |
+
+`impl` 的窗口按**符号边界**截断，不是固定行数：短函数不会连带后面几个函数。
 
 ### `dump` — 全量图落盘
 
