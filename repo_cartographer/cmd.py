@@ -411,8 +411,18 @@ def cmd_symbols(store, path_glob, budget="normal") -> dict:
             continue
         scanned_bytes += int(row["bytes"])
         syms = store.symbols_of(rel)
-        head = f"## {rel} [{row['lang']}] lines={row['lines']} symbols={len(syms)}"
-        new_lines = [head] + [f"  {line:<6} {name}" for name, line in syms] + [""]
+        # 没有符号的文件整块跳过：只留一个表头是纯浪费预算。
+        # 实测 tiny 档里 `## __main__.py [py] lines=11 symbols=0` 白占 49B。
+        if not syms:
+            continue
+        # 表头按预算档分详略：tiny 只要"哪个文件"，不关心 lang/lines 这些元数据。
+        if budget == "tiny":
+            head = f"## {rel}"
+        else:
+            head = f"## {rel} [{row['lang']}] lines={row['lines']} symbols={len(syms)}"
+        # 行号不对齐填充：`{line:<6}` 每行多 2-5 个空格纯装饰，
+        # 而"路径:行号:名字"已经是可解析的紧凑形式。
+        new_lines = [head] + [f"  {line} {name}" for name, line in syms] + [""]
         added = utf8_len("\n".join(new_lines)) + 1
         if utf8_len("\n".join(lines)) + added > cap and done > 0:
             truncated = True
@@ -644,11 +654,132 @@ def _search_fts(store, terms: list[str]) -> list[tuple[str, str]]:
     return [(r["path"], "") for r in rows]
 
 
-def cmd_search(store, query, budget="normal") -> dict:
+# ---------------------------------------------------------------------------
+# search --include-impl —— 命中收敛到单文件时，顺手把实现带回来
+# ---------------------------------------------------------------------------
+# 为什么值得做：实测「找到某函数的实现」现在要两次往返
+#   search 拿行号（~137 tok）+ read --anchor 拿实现（~365 tok）
+# 比 grep + 整读的 3257 tok 已经省 85%，但往返的价值不在 token，
+# 在**延迟**和**上下文被截断的概率**——每多一次往返就多一次被截断的机会。
+# 命中只剩一个文件、且文件里真有同名符号时，下一个动作是可以预测的，
+# 那就别让调用方再猜一次。
+
+# 附带切片的窗口宽度。和 cmd_read 的默认 around=40 一致：
+# 一个函数的完整实现通常就在这个窗口里，再宽就等于整文件搬运了。
+IMPL_AROUND = 40
+
+# 给 impl 时 body 的占用上限比例（相对预算）。
+# 留这条路是因为：body 是**定位信息**，impl 是**实现内容**，
+# 预算吃紧时先保定位——否则调用方拿到一段代码却不知道该改哪个文件。
+# body 本来就放得下的场合（绝大多数），这条不生效，impl 吃掉剩余全部额度。
+IMPL_BODY_SHARE = 0.5
+
+# impl 的骨架开销（键名 path/symbol/range/body/tokens 加上括号引号）。
+# MCP 会把整个 dict 再序列化一次，骨架也是要付钱的，不许假装它不存在。
+IMPL_SHELL_BYTES = 128
+
+
+def _impl_symbol(store, path: str, query: str) -> tuple[str, int] | None:
+    """在 path 的 symbols 表里找一个**与查询同名**的符号，返回 (name, line)。
+
+    只认大小写敏感的同名。搜索会命中 `_cmd_map`（子串、且是调用点），
+    但那不是查询要的 `cmd_map`——给了它比不给更糟：调用方会以为
+    这就是实现，读到的却是个三行的 CLI 转发函数。
+    """
+    exact = store.symbol_lines(path, str(query))
+    return (str(query), int(exact[0])) if exact else None
+
+
+def _impl_attached(store, query: str, paths: list[str], body: str, cap: int, budget: str) -> dict:
+    """决定要不要附带实现切片，返回 impl 相关字段。
+
+    总是返回 {"impl": ..., "impl_skipped": ...}，调用方无条件展开：
+      * 不带时 impl 必须是 None（不是缺键）——调用方不该靠 "in" 判断；
+      * impl_skipped 说明缺的原因，失败显式（铁律 5）。
+    """
+    size = utf8_len(body)
+
+    if not paths:
+        return {"impl": None, "impl_skipped": "no_symbol_match"}
+    if len(paths) > 1:
+        # 多文件时读者还不知道该看哪个，先给命中让他自己判断
+        return {"impl": None, "impl_skipped": "multi_file"}
+
+    path = paths[0]
+    hit = _impl_symbol(store, path, query)
+    if hit is not None:
+        name, line = hit
+    else:
+        # 数量上收敛到单文件，但没有同名符号：退一步取该文件里
+        # 包含查询串的符号（只此一个才算数，多个说明还是不知道该取谁）。
+        cand = [
+            (nm, ln)
+            for nm, ln in store.symbols_of(path)
+            if str(query).lower() in nm.lower()
+        ]
+        if len(cand) != 1:
+            return {"impl": None, "impl_skipped": "no_symbol_match"}
+        name, line = cand[0]
+
+    # 复用它，不要重写切片：锚点定位、逐行收窄、硬裁全在 _window_slice 里。
+    # 这里传行号而不是符号名，是为了跳过 cmd_read 的"fuzzy/文本兜底"分支——
+    # 我们已经确证了这个符号，不需要它再猜一次。
+    room = cap - IMPL_SHELL_BYTES - size
+    if size > cap * IMPL_BODY_SHARE:
+        # body 自己就把预算吃掉一半以上：连定位都快发不出去了，
+        # 这时候硬塞 impl 只会两头都残缺。
+        return {"impl": None, "impl_skipped": "budget"}
+
+    # cmd_read 自己是按"整份预算"裁的，会把 body 裁到预算大小；
+    # 这里借它的切片内核（_file_body + _window_slice）按剩余额度裁，
+    # 逻辑只有一份，差别只在预算参数。
+    info, error = _file_body(store, path)
+    if error is not None or room <= 0:
+        return {"impl": None, "impl_skipped": "budget"}
+
+    # 窗口起点和 cmd_read 一样从「定义行前两行」开始：
+    # 装饰器和紧邻的注释就挂在那儿，砍掉它们会把实现变成半截。
+    # 两边起切点不一致，会让"search 带的 impl"和"read 拿到的窗口"对不上，
+    # 调用方切换工具时就得多看一次——那就白省了。
+    start_line = max(1, line - 2)
+    body_impl, start, end, truncated = _window_slice(
+        info["lines"], start_line, IMPL_AROUND, room
+    )
+    if not body_impl:
+        return {"impl": None, "impl_skipped": "budget"}
+
+    payload = {
+        "path": path,
+        "symbol": name,
+        "range": [start, end],
+        "body": body_impl,
+        "tokens": est_tokens(body_impl),
+    }
+    # 骨架按真实序列化量出来的算，不用估：MCP 会把整个 dict 再序列化一次，
+    # 键名和引号一样要付钱。
+    shell = max(
+        IMPL_SHELL_BYTES,
+        utf8_len(json.dumps(payload, ensure_ascii=False)) - utf8_len(body_impl),
+    )
+    if size + utf8_len(body_impl) + shell > cap:
+        # 死了就是死了：绝不许超发（铁律 2）
+        return {"impl": None, "impl_skipped": "budget"}
+    if truncated:
+        # 切片被裁过，就老实说还得二次拉
+        payload["truncated"] = True
+        payload["next_around"] = end - start + 1
+    return {"impl": payload, "impl_skipped": None}
+
+
+def cmd_search(store, query, budget="normal", include_impl=False) -> dict:
     """在文件内容 + 符号名里搜。
 
     先走 FTS5（快），退化时用符号表 + 内容 LIKE。
     返回逐条命中：路径、行号、命中符号名（若有）。body 里只放这些，不放整文件。
+
+    include_impl=True 时，若命中收敛到单个文件、该文件里又真有与查询同名的符号，
+    就把那段实现一起带回来（新字段 `impl`），省掉一次 read 往返。
+    不满足条件时 `impl` 为 None，`impl_skipped` 说明原因。
     """
     from .tokens import head_bytes as _hb  # 局部引用，避免名字抢眼
 
@@ -742,6 +873,11 @@ def cmd_search(store, query, budget="normal") -> dict:
     scanned = 0
     for p in {h[0] for h in sym_hits} | {h[0] for h in content_hits}:
         scanned += _file_bytes(store, p)
+
+    # 内容命中收敛到几个文件——include_impl 的判定依据。
+    # 只看 content_hits 不看 sym_hits：符号名命中本身已经指向定义，
+    # 而内容命中（调用点、引用、文档提及）才是"还得知道实现在哪"的那种困惑。
+    matched_paths = sorted({h[0] for h in content_hits})
 
     # ------------------------------------------------------------------
     # 输出自适应（针对实测「search 比 grep 亏 46%」的修复）
@@ -845,6 +981,12 @@ def cmd_search(store, query, budget="normal") -> dict:
     if truncated:
         result["next_cursor"] = "结果被预算裁剪；缩窄 query（加引号短语）或用 deep 预算"
         result["next_range"] = None
+
+    # include_impl 放在最后一步：只有前面全部确定（mode / truncated / body 定稿）
+    # 才好算剩余额度，也保证 include_impl=False 时这里一行都不执行——
+    # 默认输出与加参数之前逐字节一致。
+    if include_impl:
+        result.update(_impl_attached(store, needle, matched_paths, body, cap, budget))
     return result
 
 
