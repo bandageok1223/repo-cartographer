@@ -3,8 +3,13 @@
 契约（CONTRACT.md）：~4 字节/token（latin），~1.05 token/字（CJK）。
 
 本模块只做两件事：估算 token、按 UTF-8 字节硬裁。
-裁剪必须在字节层面精确 —— 铁律 2 说的是“字节”，不是字符，所以中文
+裁剪必须在字节层面精确 —— 铁律 2 说的是"字节"，不是字符，所以中文
 一个字 3 字节，绝不能按 len(str) 算。
+
+关于估算精度：`len(s)/4` 对自然语言够用，对代码可能偏低（BPE 会切分
+snake_case、短标点各自成 token）。但没有真实 tokenizer 就无法校准，
+所以这里**保持简单公式**，改为在对外声明 saving_pct 时注明估算口径，
+不假装它是精确值。见 README「基准」一节的口径说明。
 """
 
 from __future__ import annotations
@@ -44,6 +49,9 @@ def est_tokens(s: str) -> int:
 
     规则：CJK 字符每个约 1.05 token，其余字符约 4 字节/token。
     两者相加后向上取整，至少为 1（非空串），空串为 0。
+
+    这是估算，不是真实 tokenizer。对代码可能偏差 ±10%，
+    所以对外报 saving_pct 时应说明这是估算值。
     """
     if not s:
         return 0

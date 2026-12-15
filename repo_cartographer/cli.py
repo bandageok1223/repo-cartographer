@@ -143,6 +143,10 @@ def build_parser() -> argparse.ArgumentParser:
 
     sp = sub.add_parser("search", parents=[common], help="搜符号名与全文")
     sp.add_argument("query", help="查询词，可用引号包短语")
+    sp.add_argument(
+        "--include-impl", action="store_true", dest="include_impl",
+        help="命中收敛到单文件时，把那段实现一起带回来（省一次 read 往返）",
+    )
     sp.set_defaults(func=_cmd_search)
 
     sp = sub.add_parser("deps", parents=[common], help="看某文件的 import 关系")
@@ -199,7 +203,10 @@ def _cmd_read(args) -> int:
 
 def _cmd_search(args) -> int:
     with _mk_store(args) as store:
-        r = cmd.cmd_search(store, args.query, budget=args.budget)
+        r = cmd.cmd_search(
+            store, args.query, budget=args.budget,
+            include_impl=getattr(args, "include_impl", False),
+        )
     return _emit(r, args.json)
 
 

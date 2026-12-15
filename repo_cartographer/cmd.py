@@ -516,6 +516,10 @@ def _window_slice(lines: list[str], start_line: int, around: int, budget_b: int)
 
     预算不足时是「逐行收窄」而不是直接按字节砍——砍在半个函数中间
     比少给几行更难用。收窄到只剩一行还超预算，才交给 head_bytes 硬裁。
+
+    关键不变量：返回的 end 必须和 body 里实际出现的最后一行一致。
+    早先版本 `_fit` 硬裁后没回写 end，于是 range 说 672 行、
+    body 里却只有半截——调用方按 range 二次拉取时会拿到错位的窗口。
     """
     total_lines = len(lines)
     end_line = min(total_lines, start_line + around - 1)
@@ -532,7 +536,23 @@ def _window_slice(lines: list[str], start_line: int, around: int, budget_b: int)
         body = slice_text(start_line, end_line)
         truncated = True
     body, cut = _fit(body, budget_b)
-    return body, start_line, end_line, (truncated or cut)
+    if cut:
+        # 逐行收窄到底还是超预算（单行本身太宽），只能硬裁：
+        # 此时 end 要跟着 body 里真正出现的最后一行回退，
+        # 否则 range 会谎报"我给了这行"——那比少给更坏。
+        shown = _last_line_no(body)
+        end_line = max(start_line, shown if shown is not None else start_line)
+        truncated = True
+    return body, start_line, end_line, truncated
+
+
+def _last_line_no(body: str) -> int | None:
+    """从 `   156| 内容` 形态的切片里取最后一行真实行号；空切片返回 None。"""
+    for line in reversed(body.splitlines()):
+        head = line.split("|", 1)[0].strip()
+        if head.isdigit():
+            return int(head)
+    return None
 
 
 def cmd_read(store, path, anchor=None, around=40, budget="normal") -> dict:
@@ -664,9 +684,30 @@ def _search_fts(store, terms: list[str]) -> list[tuple[str, str]]:
 # 命中只剩一个文件、且文件里真有同名符号时，下一个动作是可以预测的，
 # 那就别让调用方再猜一次。
 
-# 附带切片的窗口宽度。和 cmd_read 的默认 around=40 一致：
-# 一个函数的完整实现通常就在这个窗口里，再宽就等于整文件搬运了。
+# 附带切片的窗口上限（行）。真正的边界由 _symbol_extent 按符号算出来，
+# 这个值只作为兜底——符号抽不出来时才退化成固定窗口。
+# 实测教训：`_like_terms` 只有 8 行，固定窗口 40 行把后面两个函数也带回来了，
+# 调用方会以为那两段也属于这个符号。
 IMPL_AROUND = 40
+
+
+def _symbol_extent(lines: list[str], start: int, symbols: list[tuple[str, int]],
+                   limit: int) -> int:
+    """算出一个符号实现体的结束行（1 基，含）。
+
+    规则：从 start 开始，遇到**下一个符号的定义行**就停（不含那一行），
+    但不短于 start，也不超过 start+limit。
+
+    为什么按符号边界而不是固定窗口：给调用方一段"多带了两个无关函数"的代码，
+    和给一段"少了函数后半截"的代码一样糟——前者让他以为那些代码也相关。
+    """
+    if not lines:
+        return start
+    total = len(lines)
+    later = [ln for _nm, ln in symbols if ln > start]
+    stop = min(later) - 1 if later else total
+    # 至少覆盖定义行本身；再按 limit 收顶
+    return max(start, min(stop, total, start + limit - 1))
 
 # 给 impl 时 body 的占用上限比例（相对预算）。
 # 留这条路是因为：body 是**定位信息**，impl 是**实现内容**，
@@ -742,10 +783,17 @@ def _impl_attached(store, query: str, paths: list[str], body: str, cap: int, bud
     # 两边起切点不一致，会让"search 带的 impl"和"read 拿到的窗口"对不上，
     # 调用方切换工具时就得多看一次——那就白省了。
     start_line = max(1, line - 2)
-    body_impl, start, end, truncated = _window_slice(
-        info["lines"], start_line, IMPL_AROUND, room
-    )
+    # 按符号边界收窄，而不是固定 40 行：
+    # 短函数不该连带后面几个函数，长函数也不该被 40 行腰斩。
+    extent = _symbol_extent(info["lines"], line, store.symbols_of(path), IMPL_AROUND)
+    around = max(1, extent - start_line + 1)
+    body_impl, start, end, truncated = _window_slice(info["lines"], start_line, around, room)
     if not body_impl:
+        return {"impl": None, "impl_skipped": "budget"}
+    # 硬裁出来的 impl 是坏的：符号定义行可能被切掉一半，
+    # "给了实现"和"给了半截实现"在调用方眼里没区别，反而更容易误导。
+    # 于是这里比 cmd_read 更严——只有拿到完整窗口才发，否则明确说预算不够。
+    if truncated:
         return {"impl": None, "impl_skipped": "budget"}
 
     payload = {
@@ -764,10 +812,6 @@ def _impl_attached(store, query: str, paths: list[str], body: str, cap: int, bud
     if size + utf8_len(body_impl) + shell > cap:
         # 死了就是死了：绝不许超发（铁律 2）
         return {"impl": None, "impl_skipped": "budget"}
-    if truncated:
-        # 切片被裁过，就老实说还得二次拉
-        payload["truncated"] = True
-        payload["next_around"] = end - start + 1
     return {"impl": payload, "impl_skipped": None}
 
 
@@ -986,8 +1030,34 @@ def cmd_search(store, query, budget="normal", include_impl=False) -> dict:
     # 才好算剩余额度，也保证 include_impl=False 时这里一行都不执行——
     # 默认输出与加参数之前逐字节一致。
     if include_impl:
-        result.update(_impl_attached(store, needle, matched_paths, body, cap, budget))
+        # 判据从「content 命中收敛到单文件」放宽到「符号定义唯一」。
+        #
+        # 原因（实测）：只按 content 命中判断时触发率只有 2/12——
+        # cmd_map / cmd_read / budget_bytes 这些最常用的查询，
+        # 因为调用点散落在好几个文件，全被 multi_file 拒掉了。
+        # 但调用点散落并不代表读者需要判断：全文里只有一处 **精确定义**，
+        # 答案就是唯一的，此时不给 impl 等于白扔一次往返。
+        #
+        # 仍然拒绝的情况（保持严格）：
+        #   - 同名符号出现在多个文件（如 est_tokens 在实现和测试里都 import）
+        #   - 零个精确定义（query 只是子串或模块名，如 scan/graph）
+        impl_paths = _impl_definition_paths(store, needle)
+        result.update(_impl_attached(store, needle, impl_paths, body, cap, budget))
     return result
+
+
+def _impl_definition_paths(store, query: str) -> list[str]:
+    """找出 query 作为符号名**精确定义**所在的文件集合。
+
+    大小写敏感（COLLATE BINARY）：搜索会命中 `_cmd_map` 这种子串，
+    但 impl 必须给"用户问的那个符号"，不是"名字里含这几个字的符号"。
+    多个文件都有同名定义时返回全部，由调用方判 >1 而拒绝。
+    """
+    rows = store.conn.execute(
+        "SELECT DISTINCT path FROM symbols WHERE name = ? COLLATE BINARY",
+        (str(query),),
+    ).fetchall()
+    return sorted({r["path"] for r in rows})
 
 
 # ---------------------------------------------------------------------------

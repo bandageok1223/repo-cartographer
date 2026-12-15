@@ -163,6 +163,8 @@ TOOLS: list[dict] = [
         "description": (
             "在已索引内容里全文检索（符号名 + 文件内容），返回带行号的命中摘要，"
             "不是整段源码。适合找「哪个文件提到了 X」。命中后继续用 symbols/read 深挖。"
+            "已知查询词就是符号名、且结果大概率只有一个文件时，打开 include_impl "
+            "可省掉紧随其后的 read 往返。"
         ),
         "inputSchema": {
             "type": "object",
@@ -171,6 +173,20 @@ TOOLS: list[dict] = [
                     "string",
                     "检索词，正则或字面量由实现决定；大小写敏感的精确串最稳。",
                 ),
+                "include_impl": {
+                    "type": "boolean",
+                    "description": (
+                        "命中收敛到单个文件时，顺手把该文件里与 query **同名**符号的实现切片"
+                        "放进返回的 impl 字段，省掉一次 cartographer_read 往返。"
+                        "什么时候该开：你已经知道准确符号名、要的是实现而不只是行号。"
+                        "什么时候别开：只想看命中分布、query 是模糊的关键词（多文件命中时必然不带）、"
+                        "或预算很紧（tiny）。"
+                        "impl 的 body 也计入 budget：装不下就不带，并在 impl_skipped 说明原因"
+                        "（multi_file / no_symbol_match / budget）。默认 false，"
+                        "关闭时返回与不带此参数完全一致。"
+                    ),
+                    "default": False,
+                },
                 "budget": _prop(
                     "string",
                     "回复字节硬上限档位：tiny=1200 / normal=4000 / deep=12000 字节。",
@@ -552,7 +568,14 @@ class Server:
         query = args.get("query")
         if not isinstance(query, str) or not query.strip():
             raise _RpcError(INVALID_PARAMS, "query 必填，且必须是非空字符串")
-        return _wrap(self._cmd.cmd_search(store, query, budget))
+        # include_impl 只做布尔透传，不在这里判条件——条件全在 cmd_search 里，
+        # 免得同一套规则在两层各写一遍。
+        include_impl = args.get("include_impl")
+        if include_impl is None:
+            include_impl = False
+        elif not isinstance(include_impl, bool):
+            raise _RpcError(INVALID_PARAMS, "include_impl 必须是布尔值")
+        return _wrap(self._cmd.cmd_search(store, query, budget, include_impl))
 
     def _tool_deps(self, args: dict) -> dict:
         store = self._connect()
