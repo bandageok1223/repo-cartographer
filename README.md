@@ -79,6 +79,32 @@
 
 每次回应必须带 `bytes_raw` / `tokens_this_reply` / `saving_pct` 三个字段。**拒绝黑盒。** 没有这三个数字，"省了 token" 就只是一句话。你可以拿 `bytes_raw` 乘一下自己核对——这就是为什么它是字节数而不是 token 数。
 
+**但 `saving_pct` 的口径必须看清**，否则它会被读成一件它并不是的事：
+
+| 命令 | `bytes_raw` 是什么 | `saving_pct` 有意义吗 |
+|---|---|---|
+| `read` | 整个文件 | **有**——它本来可以整读，现在只切一段 |
+| `symbols` | 命中文件的字节和 | 有（相对"读这些文件"） |
+| `search` / `deps` / `map` | 整个文件 / 整个仓库 | **没有**——这些命令天然就是摘要，99% 是定义决定的，不是成就 |
+
+实测（本仓库）：
+
+```
+map           bytes_raw=410817（整个仓库）  reply=174B  saving=100.0%   ← 无信息量
+deps          bytes_raw=52412（整个文件）   reply=322B  saving=99.4%    ← 无信息量
+search        bytes_raw=268924             reply=271B  saving=99.9%    ← 无信息量
+read --anchor bytes_raw=52412（整个文件）   reply=2065B saving=96.1%    ← 有意义
+```
+
+**任何"摘要 vs 全文"的比值都接近 100%。** 想比较哪个命令真的更值，看绝对值：
+
+```
+map 43 tok · search 67 · deps 80 · read --anchor 516 · symbols 676
+```
+
+这条区分不是为了自我贬低，是因为一个 99% 的数字如果被当成"这个命令省了 99%"，
+用户会在该用绝对值的场合（比较工具）用错指标。
+
 ### 5. 失败显式
 
 找不到就回 `status: not_found` 加上 `near_paths` / `available` 候选。**不猜、不编。**
