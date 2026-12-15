@@ -150,12 +150,27 @@ python -m repo_cartographer deps --root . --path repo_cartographer/cli.py --budg
 | 你的意图 | 用哪个 |
 |---|---|
 | 只记得一个词，不知道在哪 | **直接 `grep -rn`**，别调 `search` |
-| 知道大概位置，且要找**实现** | `symbols` → `read --anchor`（这才是主力） |
+| 知道符号名，要**实现** | **`search --include-impl`（一次往返搞定，最省）** |
+| 知道文件路径，要某段实现 | `symbols` → `read --anchor` |
 | 想知道改 A 会不会影响 B | `deps` |
 | 第一次进一个陌生仓库 | `map`（50 文件以上收益明显） |
 | 要全量清单做离线分析 | `dump` 落盘，别读回上下文 |
 
-一句话：**`search` 只在「搜完还要读实现」时用；纯粹想看一眼命中，grep 更便宜。**
+一句话：**知道符号名 + 要看实现 → `search --include-impl`；纯粹想看一眼命中 → grep。**
+
+### `--include-impl` 怎么用
+
+```bash
+cartographer_search {"query": "budget_bytes", "budget": "normal", "include_impl": true}
+```
+
+命中收敛时直接带回实现切片，省掉一次 `read` 往返。实测三个常用查询：
+两次往返 3,400 tok → 一次 2,259 tok，**省 33.6%**。
+
+触发判据是**符号精确定义唯一**——调用点散落在十几个文件不影响。返回里看：
+- `impl` 有内容 → 直接用，不要再调 `read`
+- `impl_skipped` 为 `multi_file` / `no_symbol_match` → 按普通搜索结果走，需要实现再 `read --anchor`
+- `impl_skipped` 为 `budget` → 换 `deep` 预算，或直接 `read --anchor`
 
 ## 装法
 
