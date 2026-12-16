@@ -729,7 +729,15 @@ def cmd_read(store, path, anchor=None, around=40, budget="normal") -> dict:
     # （path/lang/total_lines/range/anchor/anchor_match/budget 七个字段，
     # 加 MCP 外壳约 520B），所以 body 只能用剩余额度。
     # 实测：tiny 档 body 用满 1200B 时线上实发 1744B，超 1.5 倍。
-    READ_OVERHEAD = 520
+    #
+    # 520 后来又不够了——`next_range` / `remaining_lines` / `wide_line`
+    # 是后加的两个字段，实测 tiny 档线上 1201B 超 1 字节。
+    # 逐项量：元数据 159B + MCP 外壳 156B = 315B，但 body 自己也有
+    # 行号前缀（每行 8B）和换行，`_window_slice` 按 budget_b 收窄时
+    # 那句"body <= budget_b"已经把前缀算进去了。
+    # 所以这里只需覆盖元数据+外壳，再留 100B 余量给
+    # next_range/remaining_lines/wide_line 这类条件字段。
+    READ_OVERHEAD = 640
     body_budget = max(1, budget_b - READ_OVERHEAD)
     body, start_line, end_line, truncated = _window_slice(
         lines, start_line, around, body_budget)

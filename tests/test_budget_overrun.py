@@ -83,6 +83,22 @@ class BudgetOverrunTest(unittest.TestCase):
             "read",
             lambda b: cmd.cmd_read(self.store, "src/mod_0.py", "func_0_alpha", 40, b))
 
+    def test_read_tiny_with_pagination_fields(self):
+        """read 的续拉字段也要算进预算。
+
+        实测踩过：tiny 档线上 1201B 超 1 字节。原因是 READ_OVERHEAD=520
+        没算后来加的 next_range / remaining_lines，
+        而这两个字段只在 truncated 时出现——所以只有真实的多页场景才会超。
+        """
+        for budget, limit in BUDGETS.items():
+            res = cmd.cmd_read(self.store, "README.md", None, 200, budget)
+            if not res.get("truncated"):
+                continue
+            self.assertIn("next_range", res, "截断了就必须给续拉入口")
+            self.assertLessEqual(
+                reply_bytes(res) * SHELL_FACTOR, limit * 1.05,
+                f"{budget}: 带续拉字段时回包 {reply_bytes(res)}B 超限")
+
     def test_deps_within_budget(self):
         self._check("deps", lambda b: cmd.cmd_deps(self.store, "src/mod_0.py", b))
 
