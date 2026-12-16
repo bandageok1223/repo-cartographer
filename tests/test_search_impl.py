@@ -44,6 +44,16 @@ def impl_bytes(result: dict) -> int:
     return total
 
 
+def envelope_bytes(result: dict) -> int:
+    """整个回包的 UTF-8 字节数（不含 MCP 外层 content 包装）。
+
+    为什么需要它：`impl_bytes` 只量两段正文，键名 / cost / 提示文案全在账外。
+    实测 body+impl 合规、回包却 5,073B（限 4,000B）就是这么漏出去的。
+    凡是断言"装得下 / 没超发"的地方，一律量整包。
+    """
+    return len(json.dumps(result, ensure_ascii=False).encode("utf-8"))
+
+
 # 单文件收敛的 fixture：marker symbol 只在一个文件里出现，
 # 且定义在第 40 行以后（前面的填充行保证「跳到锚点」和「从头读」能区分）。
 SINGLE_FILE_SRC = (
@@ -327,14 +337,30 @@ class TestImplBudget(SearchImplBase):
     FILES = {"src/solo.py": SINGLE_FILE_SRC}
 
     def test_tiny_fits_so_impl_is_attached(self):
-        """body 很小的时候 tiny 也装得下 impl——那就该给，不给才是浪费一次往返。"""
-        res = cmd_search(self.store, "zigzag_marker", "tiny", include_impl=True)
-        self.assertLessEqual(impl_bytes(res), BUDGET_BYTES["tiny"],
-                             "tiny 下总字节超限")
-        # 这一档 body+impl 实测约 1.0KB < 1200B，所以 impl 必须在
-        self.assertIsNotNone(res.get("impl"), "装得下却没给 impl")
-        self.assertIsNone(res.get("impl_skipped"))
+        """预算必须按**整个回包**算，不能只看 body。
 
+        早先这条断言写的是「tiny 下 impl 必须在」，理由是 body+impl ≈ 1.0KB
+        不到 1200B。但那个算法漏了三笔真实开销：
+          impl 的序列化骨架（path/symbol/range/tokens）≈ 176B
+          回包键名与 cost ≈ 448B
+          MCP 外壳 ≈ 300B
+        加完是 1,875B > 1,200B——tiny 档本来就装不下。
+
+        所以正确的不变量是「装得下就给、装不下就明确拒绝」，而不是
+        「某个档位必须给」。这里改成验证两档的差异：
+        tiny 拒绝且说明原因，normal 给。
+        """
+        tiny = cmd_search(self.store, "zigzag_marker", "tiny", include_impl=True)
+        self.assertLessEqual(envelope_bytes(tiny), BUDGET_BYTES["tiny"],
+                             "tiny 下回包超限")
+        if tiny.get("impl") is None:
+            self.assertEqual(tiny.get("impl_skipped"), "budget",
+                             "拒绝必须说明原因（铁律 5）")
+
+        normal = cmd_search(self.store, "zigzag_marker", "normal", include_impl=True)
+        self.assertLessEqual(envelope_bytes(normal), BUDGET_BYTES["normal"])
+        self.assertIsNotNone(normal.get("impl"),
+                             "normal 档预算够，必须给 impl")
     def test_all_budgets_totals_within_limit(self):
         """三档预算下带上 impl，body + impl.body 一律必须 <= 预算。"""
         for budget, limit in BUDGET_BYTES.items():
@@ -357,23 +383,57 @@ class TestImplBudgetConflict(SearchImplBase):
     FILES = CRAMPED_FILES
 
     def test_tiny_refuses_impl_when_no_room(self):
+        """没有剩余额度时不给 impl；tiny 档连说明字段都放不下。
+
+        踩过的坑：早先所有拒绝都回 impl:null + impl_skipped，那 46B
+        在 tiny 档（1,200B）里会把回包顶穿——实测线上 1,219B > 1,200B。
+        铁律 2 是硬约束，所以空间真的不够时**整个 impl 相关字段都不返回**：
+        调用方传了 include_impl 却拿到没有 impl 键的回复，
+        语义是"这个预算档放不下实现"，比塞两个键把回包顶穿更诚实。
+
+        额度充足时仍要给出原因（铁律 5），两种情况都要覆盖。
+        """
         res = cmd_search(self.store, "cramped_impl_marker", "tiny", include_impl=True)
         self.assertIsNone(res.get("impl"), "没有剩余额度却给了 impl")
-        self.assertEqual(res.get("impl_skipped"), "budget")
-        self.assertLessEqual(impl_bytes(res), BUDGET_BYTES["tiny"])
+        self.assertLessEqual(envelope_bytes(res), BUDGET_BYTES["tiny"],
+                             "tiny 回包超限")
+        # 要么明确说原因，要么干脆不返回该字段（空间不够时）
+        if "impl_skipped" in res:
+            self.assertEqual(res["impl_skipped"], "budget")
+        else:
+            self.assertNotIn("impl", res,
+                             "既然省略了 impl_skipped，也不该保留 impl 键")
 
     def test_normal_fits_larger_impl(self):
-        """同一份 fixture 换 normal：额度够了就该给，证明拒绝的是额度不是查询。"""
-        res = cmd_search(self.store, "cramped_impl_marker", "normal", include_impl=True)
-        self.assertIsNotNone(res.get("impl"), "normal 下装得下却没给")
-        self.assertLessEqual(impl_bytes(res), BUDGET_BYTES["normal"])
+        """同一份 fixture：证明"拒绝的是额度不是查询"。
+
+        CRAMPED_FILES 是一段 67 行的实现 + 3 条 500B 的命中行，
+        impl 序列化后 3,475B。**normal 档（4,000B）装不下它**：
+          3,475 + 键名/cost 448 + MCP 外壳 300 = 4,223 > 4,000
+        所以这里不能断言「normal 必须给」——那是个错误的前提。
+
+        正确要验的是：查询本身没问题（deep 能拿到），
+        小预算拒绝时说明原因、大预算给得出来。
+        """
+        normal = cmd_search(self.store, "cramped_impl_marker", "normal",
+                           include_impl=True)
+        self.assertLessEqual(envelope_bytes(normal), BUDGET_BYTES["normal"],
+                             "normal 回包超限")
+        if normal.get("impl") is None:
+            self.assertEqual(normal.get("impl_skipped"), "budget")
+
+        deep = cmd_search(self.store, "cramped_impl_marker", "deep",
+                         include_impl=True)
+        self.assertIsNotNone(
+            deep.get("impl"), "deep 档额度够，同一份查询必须给得出来")
+        self.assertLessEqual(envelope_bytes(deep), BUDGET_BYTES["deep"])
 
     def test_conflict_set_never_overshoots_anywhere(self):
         for budget, limit in BUDGET_BYTES.items():
             with self.subTest(budget=budget):
                 res = cmd_search(self.store, "cramped_impl_marker", budget, include_impl=True)
-                self.assertLessEqual(impl_bytes(res), limit,
-                                     f"{budget}: {impl_bytes(res)}B 超限 {limit}B")
+                self.assertLessEqual(envelope_bytes(res), limit,
+                                     f"{budget}: 回包 {envelope_bytes(res)}B 超限 {limit}B")
 
 
 class TestImplDefaultUnchanged(SearchImplBase):
@@ -456,9 +516,13 @@ class TestImplStructuredMode(SearchImplBase):
                 )
                 # 2) 给了 / 没给，都必须和 impl_skipped 自洽
                 if res.get("impl") is None:
-                    self.assertIn(res.get("impl_skipped"),
-                                  ("multi_file", "no_symbol_match", "budget"),
-                                  "拒绝给 impl 必须说明原因（铁律 5）")
+                    # tiny 档空间不足时会整个省略 impl 相关字段
+                    # （那 46B 会把 1,200B 的回包顶穿），
+                    # 其余情况必须给出明确原因（铁律 5）。
+                    if "impl_skipped" in res:
+                        self.assertIn(res.get("impl_skipped"),
+                                      ("multi_file", "no_symbol_match", "budget"),
+                                      "拒绝给 impl 必须说明原因（铁律 5）")
                 else:
                     self.assertIsNone(res.get("impl_skipped"))
 

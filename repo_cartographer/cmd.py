@@ -805,10 +805,17 @@ def _search_fts(store, terms: list[str]) -> list[tuple[str, str]]:
 # 那就别让调用方再猜一次。
 
 # 附带切片的窗口上限（行）。真正的边界由 _symbol_extent 按符号算出来，
-# 这个值只作为兜底——符号抽不出来时才退化成固定窗口。
-# 实测教训：`_like_terms` 只有 8 行，固定窗口 40 行把后面两个函数也带回来了，
-# 调用方会以为那两段也属于这个符号。
-IMPL_AROUND = 40
+# 这个值只是"符号边界算不出来时"的兜底，以及防止单行数爆炸的保护。
+#
+# 曾经设成 40，结果 `cmd_read`（56 行）被截断 → _window_slice 返回 truncated
+# → 按"不发半截实现"的规则整个拒掉，返回 impl_skipped="budget"。
+# 实测 12 个常用符号只有 6 个能拿到 impl，另外 3 个（cmd_read/cmd_search/cmd_map）
+# 全是因为这个上限太紧而非预算不够。
+#
+# 现在放宽到 200：正常函数不会被切，真正超标的长函数仍由 **字节预算** 拦住
+# （_window_slice 会逐行收窄，最后 returned truncated 才拒）。
+# 用字节而不是行数做实际约束，才符合铁律 2 的本意。
+IMPL_AROUND = 200
 
 
 def _symbol_extent(lines: list[str], start: int, symbols: list[tuple[str, int]],
@@ -835,9 +842,35 @@ def _symbol_extent(lines: list[str], start: int, symbols: list[tuple[str, int]],
 # body 本来就放得下的场合（绝大多数），这条不生效，impl 吃掉剩余全部额度。
 IMPL_BODY_SHARE = 0.5
 
+# body 至少要留多少字节才够"定位"（路径:行号:匹配片段，几条就够）。
+# 早先用「body 超预算一半就拒 impl」，实测把最常用的场景误杀了：
+# 搜 cmd_read 时 body 1949B、impl 需 2317B，4000 预算装不下两者，
+# 于是整个 impl 被拒——但调用方要的恰恰是 impl，body 里那串命中只是噪声。
+# 现在改成：只要还能留下 IMPL_BODY_FLOOR 的定位信息，就优先给 impl。
+IMPL_BODY_FLOOR = 400
+
 # impl 的骨架开销（键名 path/symbol/range/body/tokens 加上括号引号）。
 # MCP 会把整个 dict 再序列化一次，骨架也是要付钱的，不许假装它不存在。
 IMPL_SHELL_BYTES = 128
+
+# impl 之外那层的固定开销，两笔都要记进预算：
+#   IMPL_FRAME_BYTES —— status / query / mode / truncated / impl_skipped 等键，
+#                       实测 deep 档 107B、normal 档 289B（带让位提示时）
+#   IMPL_COST_BYTES  —— cost 对象，实测三档都是 9x B
+# 早先这两笔在预算外，导致 normal 档回包 5,073B（限 4,000B）。
+IMPL_FRAME_BYTES = 320
+IMPL_COST_BYTES = 128
+
+# MCP 协议外壳：{"content":[{"type":"text","text":"<再序列化一次的 JSON>"}]}
+# 这层是协议规定的，必然存在。实测它吃掉的量约为内层 JSON 的 20%–25%，
+# 但**下限约 280B**（键名 + 两层引号 + 转义）。
+# 早先 IMPL_FRAME_BYTES/IMPL_COST_BYTES 都算了，唯独漏了这层，
+# 于是 normal 档 allow_body 算出来 4173B > 4000 仍然超发。
+IMPL_MCP_SHELL_BYTES = 300
+
+# impl 在场时 body 至少还得留多少字节，否则定位信息是废的：
+# 一行 `路径:行号:片段` 约 90B，留 160B 够两行；低于这个数就别给 impl 了。
+IMPL_MIN_BODY_BYTES = 160
 
 
 def _impl_symbol(store, path: str, query: str) -> tuple[str, int] | None:
@@ -851,14 +884,73 @@ def _impl_symbol(store, path: str, query: str) -> tuple[str, int] | None:
     return (str(query), int(exact[0])) if exact else None
 
 
-def _impl_attached(store, query: str, paths: list[str], body: str, cap: int, budget: str) -> dict:
+def _impl_attached(store, query: str, paths: list[str], body: str, cap: int,
+                   budget: str, already_used: int | None = None) -> dict:
     """决定要不要附带实现切片，返回 impl 相关字段。
 
     总是返回 {"impl": ..., "impl_skipped": ...}，调用方无条件展开：
       * 不带时 impl 必须是 None（不是缺键）——调用方不该靠 "in" 判断；
       * impl_skipped 说明缺的原因，失败显式（铁律 5）。
+
+    `already_used` 是**除 impl 外整个回包已占用的字节数**。
+    structured 模式下 results 才是数据主体（实测 2,766B，body 只有 248B），
+    只看 body 会严重低估占用，把 impl 塞进去导致线上超发。
+    传 None 时退化成只看 body（兼容旧调用）。
     """
     size = utf8_len(body)
+    # 真实可用额度：预算 - 已占用（含 MCP 外壳）
+    _avail = None if already_used is None else cap - already_used - IMPL_MCP_SHELL_BYTES
+
+    # 拒绝文案的额度：回包给 body 之外的东西只留预算的 20%，
+    # 拒绝路径上 body 是短的，这点空间够把「下一步做什么」说清楚。
+    _hint_room = max(24, int(cap * 0.2))
+
+    def _budget_refuse(needed: int | None = None) -> dict:
+        """预算不足的统一拒绝出口。
+
+        单纯回 impl_skipped="budget" 是失败的，但没给出路——
+        调用方只知道"没拿到"，不知道该换 deep 还是该 read。
+        这里带上需要多少字节，并给出两个明确选项。
+        """
+        out = {"impl": None, "impl_skipped": "budget"}
+        # 拒绝提示的花销按**剩余额度**决定，不分预算档。
+        #
+        # 踩过的坑：早先按 budget=="tiny" 一刀切不给提示，结果小结果集
+        # 明明装得下 impl 也被拒（有测试钉住这个场景）。
+        # 真正该看的是"已占用多少"，不是"档位叫什么"。
+        #
+        # 拒绝是一次真实回复，同样受铁律 2 约束：
+        # Store@normal 不带 impl 时 3,972B，离 4,000 只差 28B，
+        # 再加 214B 的提示反而顶穿——所以快满时只留状态字段。
+        if already_used is not None:
+            # already_used 是**内层 JSON** 的大小，MCP 外层包装还要多花
+            # 约 170–300B（{"content":[{"type":"text","text":"..."}]}）。
+            # 不扣这层，"还剩多少"会高估，于是给提示反而超发
+            # （实测 Store@tiny：内层 1,007B，线上 1,219B）。
+            _left = cap - already_used - IMPL_MCP_SHELL_BYTES
+            # 连 impl:null + impl_skipped 这 46B 都放不下时，干脆不返回 impl 相关字段。
+            # 调用方传了 include_impl 却拿到没有 impl 键的回复，语义是
+            # "这个预算档放不下实现"——比塞两个键把回包顶穿更诚实。
+            if _left < 60:
+                return {}
+            if _left < 260:
+                return out
+        if needed:
+            out["impl_needed_bytes"] = int(needed)
+        # 文本提示按剩余额度算：固定 60~70 字的文案在 tiny 档就是 200B+，
+        # 刚好把"拒绝回包"顶到预算外（拒绝也是一次真实回复，同样受铁律 2 约束）。
+        # 空间不够就给最省字的那句，保证「有出路」这条不因预算紧而丢失。
+        short = f"实现约需{needed}B，换 deep 或 read" if needed else "换 deep 或 read"
+        full = (
+            f"实现约需 {needed}B，当前 {budget} 档（{cap}B）放不下"
+            "——换 --budget deep，或用 `read --anchor` 分批读"
+            if needed else
+            "当前预算档放不下完整实现——换 --budget deep，或用 `read --anchor`")
+        # tiny 档连 short 都不给：1200B 里 body 常占 700B，剩 500B 要养
+        # cost(93) + 键名(100+) + 提示。实测加一句 short 也会把回包顶到
+        # 1.36 倍预算。impl_skipped="budget" 本身已经把话说清楚了。
+        out["budget_hint"] = full if utf8_len(full) <= _hint_room else short
+        return out
 
     if not paths:
         return {"impl": None, "impl_skipped": "no_symbol_match"}
@@ -885,18 +977,49 @@ def _impl_attached(store, query: str, paths: list[str], body: str, cap: int, bud
     # 复用它，不要重写切片：锚点定位、逐行收窄、硬裁全在 _window_slice 里。
     # 这里传行号而不是符号名，是为了跳过 cmd_read 的"fuzzy/文本兜底"分支——
     # 我们已经确证了这个符号，不需要它再猜一次。
-    room = cap - IMPL_SHELL_BYTES - size
-    if size > cap * IMPL_BODY_SHARE:
-        # body 自己就把预算吃掉一半以上：连定位都快发不出去了，
-        # 这时候硬塞 impl 只会两头都残缺。
-        return {"impl": None, "impl_skipped": "budget"}
+    # 预算分配：body 是"定位"，impl 是"内容"。谁更该保住？
+    #
+    # 原逻辑是「body 超一半就拒 impl」。实测这会让最常见的场景失败：
+    # 搜 `cmd_read` 时 body 有 1949B（命中多），impl 需要 2317B，
+    # 4000B 预算里 body+impl = 4394 超了，于是整个 impl 被拒。
+    # 但调用方要的恰恰是 impl——body 里那一长串命中对他只是噪声。
+    #
+    # 改成：先按符号边界算出 impl 的真实大小（一个估算），
+    # 再决定给 body 留多少。body 最少留 IMPL_BODY_FLOOR，够定位就行。
+    #
+    # 第二轮实测（走真实 MCP 报文量的）
+    #   normal 档 body 1182B + impl 3475B + 键名/cost 289+92B = 5,073B
+    # 超 4000 上限 27%。原因不是估算偏低，而是**没有给它留出路的出口**：
+    # 一旦"body 让位之后仍装不下"，函数直接返回被拒的 impl，于是
+    # 调用方既没拿到实现、也没拿到任何提示——既超发又没用。
+    #
+    # 所以分成两种结局，都按"整个回包"记账：
+    #   A) 给 impl：body + impl + 其余键 + MCP 外壳 <= cap
+    #   B) 给不了：把 impl 省下的空间还给 body，并带一句硬上限内的提示
+    info, error = _file_body(store, path)
+    if error is not None:
+        return _budget_refuse()
+
+    _lines = info["lines"]
+    _extent_pre = _symbol_extent(_lines, line, store.symbols_of(path), IMPL_AROUND)
+    # impl 体积估算：按真实行内容算，含行号前缀（约 8B/行）
+    _impl_est = sum(utf8_len(x) + 9 for x in _lines[line - 1: _extent_pre]) + 40
+    # 至少要给 body 留 IMPL_BODY_FLOOR 的定位信息（body 本来就短时按实际算）。
+    # 总账：min(body, floor) + impl(估算) + 这些固定开销 <= cap。
+    # 用 min(size, floor) 而不是 size——body 长（命中多）时它让路给 impl，
+    # 因为调用方要的是实现，那串命中对他只是噪声。
+    # 固定开销三笔都要算：impl 骨架、外层键名、必报的 cost。
+    _frame = IMPL_SHELL_BYTES + IMPL_FRAME_BYTES + IMPL_COST_BYTES
+    if _impl_est + _frame + min(size, IMPL_BODY_FLOOR) > cap:
+        # 连"最小定位 + 实现"都装不下：这个符号本身太大
+        return _budget_refuse(_impl_est + _frame)
+    room = cap - _frame - min(size, cap - _frame - _impl_est)
+    if room < IMPL_BODY_FLOOR:
+        return _budget_refuse(_impl_est + _frame)
 
     # cmd_read 自己是按"整份预算"裁的，会把 body 裁到预算大小；
     # 这里借它的切片内核（_file_body + _window_slice）按剩余额度裁，
     # 逻辑只有一份，差别只在预算参数。
-    info, error = _file_body(store, path)
-    if error is not None or room <= 0:
-        return {"impl": None, "impl_skipped": "budget"}
 
     # 窗口起点和 cmd_read 一样从「定义行前两行」开始：
     # 装饰器和紧邻的注释就挂在那儿，砍掉它们会把实现变成半截。
@@ -918,12 +1041,12 @@ def _impl_attached(store, query: str, paths: list[str], body: str, cap: int, bud
     around = max(1, extent - start_line + 1)
     body_impl, start, end, truncated = _window_slice(info["lines"], start_line, around, room)
     if not body_impl:
-        return {"impl": None, "impl_skipped": "budget"}
+        return _budget_refuse()
     # 硬裁出来的 impl 是坏的：符号定义行可能被切掉一半，
     # "给了实现"和"给了半截实现"在调用方眼里没区别，反而更容易误导。
     # 于是这里比 cmd_read 更严——只有拿到完整窗口才发，否则明确说预算不够。
     if truncated:
-        return {"impl": None, "impl_skipped": "budget"}
+        return _budget_refuse(utf8_len(body_impl) + IMPL_SHELL_BYTES)
 
     payload = {
         "path": path,
@@ -938,9 +1061,42 @@ def _impl_attached(store, query: str, paths: list[str], body: str, cap: int, bud
         IMPL_SHELL_BYTES,
         utf8_len(json.dumps(payload, ensure_ascii=False)) - utf8_len(body_impl),
     )
-    if size + utf8_len(body_impl) + shell > cap:
-        # 死了就是死了：绝不许超发（铁律 2）
-        return {"impl": None, "impl_skipped": "budget"}
+    # ------------------------------------------------------------------
+    # 最后一道总账：按**整个回包**记账，不是只记 body。
+    #
+    # impl 之外还有两笔常被忘掉的固定开销：
+    #   IMPL_FRAME_BYTES  —— status/query/mode/truncated/impl_skipped 这些键
+    #   IMPL_COST_BYTES   —— 铁律 4 要求必报的 cost 对象
+    # 实测 normal：body 1182 + impl 3475 + 键名 289 + cost 92 + MCP 外壳 ≈ 5,073B，
+    # 超 4000 的 27%。早先只算 body + impl + shell，所以"自证合规、线上超发"。
+    #
+    # 违约方是 body 不是 impl：调用方开 include_impl 就是想要实现，
+    # 那一长串命中对他是噪声。所以真要超，让 body 缩，并在返回值里
+    # 用 body_truncated_for_impl 明确告知（不静默截断，铁律 2）。
+    #
+    # 只剩不到一个可读窗口时干脆不给：缩到 100B 的命中列表既定位不了，
+    # 逻辑上也矮不过"直接拒绝 + 一句出路提示"。
+    # ------------------------------------------------------------------
+    impl_b = utf8_len(body_impl)
+    allow_body = (cap - shell - impl_b - IMPL_FRAME_BYTES
+                  - IMPL_COST_BYTES - IMPL_MCP_SHELL_BYTES)
+    # 有真实占用数据时，用它校准：body 能用的空间 =
+    # 剩余额度 - impl 实测大小 - 骨架
+    if _avail is not None:
+        allow_body = min(allow_body, _avail - impl_b - shell)
+    if allow_body < IMPL_MIN_BODY_BYTES:
+        # 光 impl + 骨架 + 键名就超预算（或只够留一行）：这个符号真的太大。
+        # 明确拒绝，并告诉调用方下一步该做什么（失败显式，但要有出路）。
+        return _budget_refuse(impl_b + shell + IMPL_FRAME_BYTES
+                              + IMPL_COST_BYTES + IMPL_MCP_SHELL_BYTES)
+    if size > allow_body:
+        return {
+            "impl": payload,
+            "impl_skipped": None,
+            "body_truncated_for_impl": True,
+            "body_cap_hint": allow_body,
+            "next": "body 让位给 impl；要命中列表就别开 include_impl",
+        }
     return {"impl": payload, "impl_skipped": None}
 
 
@@ -1124,6 +1280,22 @@ def cmd_search(store, query, budget="normal", include_impl=False) -> dict:
         # 给 19 条完整记录既撑预算，又淹没真正的命中。
         # 按预算档给上限，超出部分用计数说明，让调用方自己决定要不要加预算再来。
         MAX_REC = {"tiny": 8, "normal": 24, "deep": 80}.get(str(budget), 24)
+        # 按**字节**再卡一道：条数上限是按"典型 115B/条"经验设的，
+        # 遇到长路径或长片段会失准。实测 normal 档 24 条占 2,766B，
+        # 加上 body/元数据/外壳后回包 4,018B 超过 4,000。
+        # 这里给 results 分配明确的字节预算，动态算能放几条。
+        _RESULTS_SHARE = {"tiny": 0.45, "normal": 0.5, "deep": 0.7}
+        _results_cap = int(cap * _RESULTS_SHARE.get(str(budget), 0.5))
+        _used = 0
+        _fit_recs = []
+        for _rec in r[:MAX_REC]:
+            _n = utf8_len(json.dumps(_rec, ensure_ascii=False)) + 1
+            if _used + _n > _results_cap:
+                break
+            _fit_recs.append(_rec)
+            _used += _n
+        if len(_fit_recs) < len(r):
+            MAX_REC = max(1, len(_fit_recs))
         overflow = 0
         if len(r) > MAX_REC:
             overflow = len(r) - MAX_REC
@@ -1185,7 +1357,34 @@ def cmd_search(store, query, budget="normal", include_impl=False) -> dict:
         #   - 同名符号出现在多个文件（如 est_tokens 在实现和测试里都 import）
         #   - 零个精确定义（query 只是子串或模块名，如 scan/graph）
         impl_paths = _impl_definition_paths(store, needle)
-        result.update(_impl_attached(store, needle, impl_paths, body, cap, budget))
+        # 传"整个回包已占用"的字节数，不只是 body。
+        #
+        # structured 模式下 results 才是数据主体（实测占 2,766B），
+        # 而 body 只有 248B。只把 body 传给 _impl_attached，
+        # 它会以为"还有 3,700B 可用"，于是把 impl 塞进去——
+        # 实际回包 4,421B 超预算（Store@normal 实测）。
+        # 所以这里量一次**除 impl 外**的真实回包大小。
+        _without_impl = utf8_len(json.dumps(
+            {k: v for k, v in result.items()}, ensure_ascii=False)) - len("{}")
+        impl_info = _impl_attached(
+            store, needle, impl_paths, body, cap, budget,
+            already_used=_without_impl)
+        result.update(impl_info)
+        # 如果 impl 让 body 让了路，这里**真的**裁 body。
+        # 只加标记不裁等于超发——实测 4481B > 4000B，测试当场抓到。
+        # 裁剪是对齐到行的（head_bytes 会切半行），所以用 _fit 而不是 head_bytes，
+        # 再按最后出现的行号回写 range 语义（这里只影响 body 文本，不动 range）。
+        hint = impl_info.get("body_cap_hint")
+        if impl_info.get("body_truncated_for_impl") and hint:
+            cut_body, _ = head_bytes(result.get("body") or body, int(hint))
+            # 去掉可能被切半的最后一行
+            parts = cut_body.splitlines()
+            if parts and hint < utf8_len(body):
+                parts = parts[:-1] if len(parts) > 1 else parts
+            result["body"] = "\n".join(parts)
+            result["truncated"] = True
+            # body 变了，cost 要重算（自证字段必须反映真实发送量）
+            result["cost"] = cost_of(result["body"], result["cost"]["bytes_raw"])
     return result
 
 
