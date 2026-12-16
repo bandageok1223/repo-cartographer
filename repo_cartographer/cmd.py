@@ -1207,9 +1207,12 @@ def _impl_definition_paths(store, query: str) -> list[str]:
 # dump —— 全量落盘（铁律 1 的唯一出口）
 # ---------------------------------------------------------------------------
 def cmd_dump(store, out=None, budget="normal") -> dict:
-    """把全量索引写到 out（默认 ./.repo-cartographer-map.json），只回摘要。
+    """把全量索引写到 out（默认 <root>/.repo-cartographer-map.json），只回摘要。
 
-    out 是相对路径时按 Path.cwd() 解析；目录不存在会 mkdir -p。
+    相对路径按 **store.root** 解析，不是 Path.cwd()。
+    早先用 cwd 时有个真实后果：在任何别的目录调 dump，文件都会落到那个目录，
+    而不是被索引的项目里——测试跑起来还把产物写进了仓库根，被误提交。
+    索引描述的是 root 那个项目，产物就该跟着 root 走。
     """
     conn = store.conn
     files = []
@@ -1231,11 +1234,11 @@ def cmd_dump(store, out=None, budget="normal") -> dict:
     }
 
     if out is None:
-        out_path = Path.cwd() / ".repo-cartographer-map.json"
+        out_path = store.root / ".repo-cartographer-map.json"
     else:
         out_path = Path(out)
         if not out_path.is_absolute():
-            out_path = Path.cwd() / out_path
+            out_path = store.root / out_path
     out_path.parent.mkdir(parents=True, exist_ok=True)
     data = json.dumps(payload, ensure_ascii=False, indent=1)
     out_path.write_text(data, encoding="utf-8")

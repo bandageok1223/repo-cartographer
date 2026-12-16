@@ -61,3 +61,6 @@ desktop.ini
 # 工作区临时目录（不属于本仓库）
 scratch/
 
+
+# 索引与 dump 产物（前缀匹配，含 .repo-cartographer-map.json）
+.repo-cartographer*

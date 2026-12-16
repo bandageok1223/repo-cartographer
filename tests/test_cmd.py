@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import json
 import unittest
+from pathlib import Path
 
 from repo_cartographer import cmd as cmd_mod
 from repo_cartographer.cmd import (
@@ -401,6 +402,43 @@ class TestCmdDump(CmdTestBase):
         out = self.proj.root.parent / "nested" / "deeper" / "dump.json"
         cmd_dump(self.store, out)
         self.assertTrue(out.exists(), "dump 应自动建父目录")
+
+    def test_dump_default_path_follows_root_not_cwd(self):
+        """默认输出必须落在 store.root，不是进程 cwd。
+
+        早先用 Path.cwd()：在任何别的目录调 dump，产物会落到那个目录，
+        而不是被索引的项目里——测试跑起来还把 .repo-cartographer-map.json
+        写进了仓库根目录，被误提交。索引描述的是 root 那个项目，产物就该跟着 root。
+        """
+        import os
+
+        cwd_before = os.getcwd()
+        cwd_artifact = Path(cwd_before) / ".repo-cartographer-map.json"
+        existed_before = cwd_artifact.exists()
+
+        res = cmd_dump(self.store, None)
+        out = Path(res["out"])
+
+        # 落在 root 下
+        self.assertTrue(
+            out.exists(), "dump 的默认输出文件不存在")
+        self.assertEqual(
+            out.resolve().parent, self.proj.root.resolve(),
+            f"默认输出落到了 {out.parent}，应在 store.root {self.proj.root}")
+
+        # cwd 里不该多出东西
+        if not existed_before:
+            self.assertFalse(
+                cwd_artifact.exists(),
+                "dump 把产物写进了进程 cwd——这会把运行产物漏进仓库")
+
+    def test_dump_relative_path_resolves_against_root(self):
+        """相对路径也要相对 root 解析。"""
+        res = cmd_dump(self.store, ".repo-cartographer-map.json")
+        out = Path(res["out"])
+        self.assertEqual(
+            out.resolve().parent, self.proj.root.resolve(),
+            "相对路径没按 root 解析")
 
 
 class TestCmdDeps(CmdTestBase):
