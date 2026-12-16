@@ -221,6 +221,26 @@ _RULES: list[tuple[frozenset[str] | None, re.Pattern[str], int]] = [
     ),
     (
         frozenset(_JSISH),
+        # 赋值式函数：`Foo.prototype.bar = function bar(...)`、
+        # `app.init = function init() {`、`exports.x = async function(...)`。
+        #
+        # 这条是补的洞。实测（express，165 文件）：
+        # lib/application.js 有 631 行，原规则只抽出 2 个符号
+        # （logerror、tryRender 那两个内部函数）——因为 express 的
+        # 20 多个方法全是 `app.init = function init() {` 这种写法，
+        # 既不是 `function init()`，也不是箭头函数，一条规则都没命中。
+        #
+        # 取名字时优先取 `function` 后面的具名（更准），没有就用等号左边的。
+        # 左边带点号只取最后一段：`app.init` -> `init`。
+        re.compile(
+            r"^(?:export\s+)?"
+            r"(?:[A-Za-z_$][\w$]*\.)*(?P<n>[A-Za-z_$][\w$]*)"
+            r"\s*=\s*(?:async\s+)?function\b(?:\s+[A-Za-z_$][\w$]*)?\s*\("
+        ),
+        1,
+    ),
+    (
+        frozenset(_JSISH),
         re.compile(r"^(?:export\s+)?(?:type|interface|enum|namespace|declare)\s+(?P<n>[A-Za-z_$][\w$]*)"),
         1,
     ),
@@ -229,11 +249,24 @@ _RULES: list[tuple[frozenset[str] | None, re.Pattern[str], int]] = [
         re.compile(r"^(?:export\s+)?(?:const|let)\s+(?P<n>[A-Za-z_$][\w$]*)\s*(?::[^=]+)?=\s*(?:React\.)?(?:memo|forwardRef|createContext)\b"),
         1,
     ),
-    (
-        frozenset(_JSISH),
-        re.compile(r"^[ \t]+(?:(?:public|private|protected|static|readonly|async|get|set|override)\s+)*(?P<n>[A-Za-z_$][\w$]*)\s*\([^)]*\)\s*(?::\s*[^={]+)?\{\s*$"),
-        1,
-    ),
+    # 这里原有一条「缩进的 `name(args) {` 就算方法定义」的规则，已删除。
+    #
+    # 它是错的：那个形态在 JS 里**几乎只出现在控制流语句**。
+    # 实测（express，165 文件）用 `^\s+name(args)\s*\{$` 去匹配 lib/*.js，
+    # 命中的行是：
+    #     if (router === null) {
+    #     if (env === 'production') {
+    #     for (var i = 0; i < name.length; i++) {
+    #     switch (setting) {
+    # 一个真方法都没有 —— JS 的类方法写作 `name(args) {` 时也在 class 体内，
+    # 但更常见的写法是 `Foo.prototype.x = function`（见上面那条赋值式规则）
+    # 和 `x = () => …`。
+    #
+    # 保留它的代价是实打实的：搜 router 时 impl 会给到
+    # test/app.router.js:411 的 `router(req, res, function (err) {`。
+    # 试过用负向断言（参数里不含 function/=>）补救，express 的符号数
+    # 从 1771 掉到 173 —— 把真方法也一起杀了。
+    # 删掉之后 1771 里留下的是赋值式规则抽出来的真方法。
     # --- Go（必须排在 C 家族之前：`func (r *T) Name(...)` 会被 C 家族误读）---
     (frozenset({"go"}), re.compile(r"^func\s+\([^)]*\)\s*(?P<n>[A-Za-z_]\w*)"), 1),
     (frozenset({"go"}), re.compile(r"^func\s+(?P<n>[A-Za-z_]\w*)"), 1),

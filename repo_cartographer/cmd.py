@@ -138,19 +138,56 @@ def _near_paths(store, needle: str, limit: int = 8) -> list[str]:
     if not needle:
         return paths[:limit]
 
+    # ------------------------------------------------------------------
+    # 目录结构优先：这是真实仓库里最要紧的一条。
+    #
+    # 实测（flask，196 文件）：
+    #   查 src/flask/ap.py  → 建议 docs/api.rst、docs/appcontext.rst …
+    #   只因为 basename 都以 "ap" 开头，而真正该给的是 src/flask/app.py。
+    #   查 no/such/file.py  → 建议 docs/patterns/fileuploads.rst，因为都有 "file"。
+    #
+    # 用户写了目录，说明他知道文件在哪一层，只是名字记错了。
+    # 所以：目录部分越长、越接近的候选排前面；目录完全不沾边的降权。
+    # ------------------------------------------------------------------
+    wanted_dir = needle.rsplit("/", 1)[0] if "/" in needle else ""
+
+    def _dir_affinity(p: str) -> float:
+        """0..1：候选路径的目录与输入目录的接近程度。"""
+        p_dir = p.lower().rsplit("/", 1)[0] if "/" in p else ""
+        if not wanted_dir:
+            return 0.0
+        if p_dir == wanted_dir:
+            return 1.0
+        # 输入目录是候选目录的前缀（或反之）→ 强相关
+        if p_dir.startswith(wanted_dir) or wanted_dir.startswith(p_dir):
+            return 0.8
+        # 逐级比较：共有几段
+        a = wanted_dir.split("/")
+        b = p_dir.split("/")
+        common = 0
+        for x, y in zip(a, b):
+            if x != y:
+                break
+            common += 1
+        return 0.5 * (common / max(len(a), len(b))) if common else 0.0
+
     hit = [p for p in paths if needle in p.lower()]
     if hit:
+        # 同一层命中里，先按目录亲和度排，再按路径长度（越短越可能是精确目标）
+        hit.sort(key=lambda p: (-_dir_affinity(p), len(p), p))
         return hit[:limit]
 
     base = needle.rsplit("/", 1)[-1]
     hit = [p for p in paths if p.lower().rsplit("/", 1)[-1] == base]
     if hit:
+        hit.sort(key=lambda p: (-_dir_affinity(p), len(p), p))
         return hit[:limit]
 
     stem = base.rsplit(".", 1)[0]
     if stem:
         hit = [p for p in paths if stem in p.lower()]
         if hit:
+            hit.sort(key=lambda p: (-_dir_affinity(p), len(p), p))
             return hit[:limit]
 
     # 第 4 层：模糊匹配。拿文件名（含扩展名）和词干各算一次，
@@ -963,8 +1000,23 @@ def _impl_attached(store, query: str, paths: list[str], body: str, cap: int,
     if not paths:
         return {"impl": None, "impl_skipped": "no_symbol_match"}
     if len(paths) > 1:
-        # 多文件时读者还不知道该看哪个，先给命中让他自己判断
-        return {"impl": None, "impl_skipped": "multi_file"}
+        # 多文件时不给实现——但必须说清**是哪几个文件**。
+        #
+        # 实测（zod，627 文件）：ZodObject 在 v3/types.ts:2460 和
+        # v4/classic/schemas.ts:1599 各有一处定义。这种情况确实不该猜，
+        # 但只回一句 "multi_file" 等于让人去翻 results 里那 14 条命中。
+        # 把定义点直接列出来，他一次 read 就能拿到想看的那个。
+        _defs = []
+        for _p in paths[:6]:
+            _hit = _impl_symbol(store, _p, query)
+            if _hit:
+                _defs.append({"path": _p, "line": _hit[1]})
+        out = {"impl": None, "impl_skipped": "multi_file"}
+        if _defs:
+            out["impl_candidates"] = _defs
+            out["next"] = (f"{len(paths)} 处同名定义——挑一个用 "
+                           f"read --anchor 拿，别让工具替你猜")
+        return out
 
     path = paths[0]
     hit = _impl_symbol(store, path, query)
@@ -1034,6 +1086,19 @@ def _impl_attached(store, query: str, paths: list[str], body: str, cap: int,
     # 两边起切点不一致，会让"search 带的 impl"和"read 拿到的窗口"对不上，
     # 调用方切换工具时就得多看一次——那就白省了。
     start_line = max(1, line - 2)
+    # `line - 2` 有时会切进注释块中间。
+    #
+    # 实测（express）：app.route 的定义在 256 行，往前两行是 254 的 `*/`，
+    # 于是 impl 的 body 以 `*/` 开头，看着像代码坏了。
+    # 如果起点那行是块注释的结尾，继续往前找注释的开头，
+    # 找不到就退回定义行本身。
+    _sl = start_line
+    if _sl < line and info["lines"][_sl - 1].strip().endswith("*/"):
+        _probe = _sl
+        while _probe > 1 and "/*" not in info["lines"][_probe - 1]:
+            _probe -= 1
+        # 找到 `/*` 就把整个注释块带上，否则退回定义行
+        start_line = _probe if "/*" in info["lines"][_probe - 1] else line
     # 按符号边界收窄，而不是固定 40 行：
     # 短函数不该连带后面几个函数，长函数也不该被 40 行腰斩。
     extent = _symbol_extent(info["lines"], line, store.symbols_of(path), IMPL_AROUND)
@@ -1181,13 +1246,40 @@ def cmd_search(store, query, budget="normal", include_impl=False) -> dict:
                 break
 
     if not sym_hits and not content_hits:
-        return {
+        # 失败要显式，但光说"没找到"不够——调用方下一步该搜什么？
+        # 实测（flask）搜 totally_nonexistent_xyz_123 时 available 是空的，
+        # 调用方只能瞎猜。这里给三样东西：
+        #   1. 名字相近的符号（拼错、缩写时最有用）
+        #   2. 这个仓库里符号最多的几个名字（告诉他大概有什么）
+        #   3. 路径候选（可能他其实想找文件）
+        import difflib
+
+        _names = [r["name"] for r in store.conn.execute(
+            "SELECT DISTINCT name FROM symbols ORDER BY name")]
+        _low = needle.lower()
+        _near_syms = difflib.get_close_matches(_low, [n.lower() for n in _names],
+                                               n=8, cutoff=0.6)
+        # get_close_matches 返回小写，映射回原始大小写
+        _by_low = {n.lower(): n for n in _names}
+        _near_syms = [_by_low[x] for x in _near_syms if x in _by_low]
+        _top = [r["name"] for r in store.conn.execute(
+            "SELECT name, COUNT(*) c FROM symbols GROUP BY name "
+            "ORDER BY c DESC, name LIMIT 8")]
+        _res = {
             "status": "not_found",
             "query": needle,
             "near_paths": _near_paths(store, needle),
-            "available": [],
-            "cost": cost_of("", 0),
+            "near_symbols": _near_syms,
+            "available": _near_syms or _top,
         }
+        # cost 必须反映这个回包本身（候选列表也是发出去的字节）。
+        # 早先这里写 cost_of("", 0)，报 0 tok —— 而实际回包有上百字节，
+        # 自证字段低报比不报更坏。
+        _payload = json.dumps(_res, ensure_ascii=False)
+        _res["cost"] = cost_of("", 0)
+        _res["cost"]["bytes_this_reply"] = utf8_len(_payload)
+        _res["cost"]["tokens_this_reply"] = est_tokens(_payload)
+        return _res
 
     # 排序：实现优先于测试，测试优先于文档。
     # 理由：搜一个函数名时，用户想看到的是它的定义，不是 30 处调用它的断言。
