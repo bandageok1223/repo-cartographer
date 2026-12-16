@@ -16,11 +16,12 @@
 
 **一次性把全量代码库 map 塞进上下文，在中大型仓库上根本不是"节省多少"的问题——它在第一步就已经装不下了。**
 
-下面三行全部是本机实测（`scripts/bench.py`，假设 12 轮会话）：
+下面三行全部是本机实测（`scripts/bench.py`，假设 12 轮会话）。**本仓库这一行的数字随每次改动刷新**，
+换机器/换版本会变；后两行是外部仓库，这台机器上已经没有它们的 checkout，因此**未能复测**，按历史实测保留。
 
 | 仓库 | 朴素做法（全量塞） | 结构化做法 | 差距 |
 |---|---|---|---|
-| 本仓库 25 文件 | 6,970,000 tok | 1,904 tok | 3,660× |
+| 本仓库 30 文件 | 10,886,000 tok | 1,310 tok | 8,310× |
 | zod 591 文件 | 103,000,000 tok | 1,262 tok | 81,969× |
 | openai SDK 1,379 文件 | 209,000,000 tok | 2,244 tok | 93,178× |
 
@@ -32,13 +33,13 @@
 
 | 仓库 | 单轮全量 | 200K 窗口装得下？ |
 |---|---|---|
-| 25 文件 | 89,353 tok | ✅ |
+| 30 文件（本仓库） | 139,562 tok | ✅ |
 | 591 文件 | 1,326,210 tok | ❌ |
 | 1,379 文件 | 2,680,658 tok | ❌ |
 
 591 文件的仓库，单轮就要 133 万 token。主流模型 200K 的上下文窗口在**第一步就爆了**——这时候讨论"省 99% 还是 99.5%"没有意义，因为它从来不是一个能用的策略。
 
-小仓库里看不出来，是因为 89K token 塞得下，重发十几轮也扛得住。这个差别不是「大一点」，是**性质不同**——阈值就在中间某处，而且一旦越过去了，靠调提示词调不回来。
+小仓库里看不出来，是因为 14 万 token 塞得下，重发十几轮也扛得住。这个差别不是「大一点」，是**性质不同**——阈值就在中间某处，而且一旦越过去了，靠调提示词调不回来。
 
 于是有了这个项目的两条基本设计压力：
 
@@ -61,7 +62,11 @@
 
 ### 2. 默认增量，单次回复有硬字节上限
 
-每个命令的上限是 `BUDGETS[budget]` 字节。**超了就返回被裁过的内容并标记 `truncated: true`，同时给出继续拉的参数**——不许静默截断（假装返回了全部），也不许超发（"这次内容多，破个例"）。破例一次，预算这个概念就破产了，因为调用方从此无法根据预算做规划。
+每个命令的上限是 `BUDGETS[budget]` 字节，而且**约束的是整个回包，不只是 `body`**。**超了就返回被裁过的内容并标记 `truncated: true`，同时给出继续拉的参数**——不许静默截断（假装返回了全部），也不许超发（"这次内容多，破个例"）。破例一次，预算这个概念就破产了，因为调用方从此无法根据预算做规划。
+
+「整个回包」是踩出来的：早期 `_fit()` 只把 `body` 压进预算，元数据（`budget`/`next_paths`/`files`…）和 MCP 外壳全在预算之外。
+实测 `symbols --budget deep` 的 body 是 11,719 B（限 12,000，看着合规），线上实发却到 25 KB 量级。
+现在 `body` 只拿剩余额度（各命令按实测膨胀率预留 500–520 B），`tests/test_budget_overrun.py` 盯着这条不许退回去。
 
 硬上限是整个设计里最不舒服的部分，也是唯一能让成本可预测的部分。
 
@@ -78,6 +83,13 @@
 ### 4. 自证
 
 每次回应必须带 `bytes_raw` / `tokens_this_reply` / `saving_pct` 三个字段。**拒绝黑盒。** 没有这三个数字，"省了 token" 就只是一句话。你可以拿 `bytes_raw` 乘一下自己核对——这就是为什么它是字节数而不是 token 数。
+
+三个字段里有两个必须先看清口径：
+
+- **`tokens_this_reply` 是估算**，不是分词器实测。`est_tokens()` 按 latin ≈ 4 B/token 算，
+  对代码偏乐观（真实值更接近 2–3 B/token），所以这个数字宜按"下限"读。
+- **`saving_pct` 对 `deps` / `dump` 是 `null`**——它们的对位基线不是"整文件/整仓库"，
+  拿那个当分母算出的 99% 没有区分度。
 
 **这三个字段的精度不同，必须分开看：**
 
@@ -97,17 +109,24 @@
 实测（本仓库）：
 
 ```
-map           bytes_raw=410817（整个仓库）  reply=174B  saving=100.0%   ← 无信息量
-deps          bytes_raw=52412（整个文件）   reply=322B  saving=99.4%    ← 无信息量
-search        bytes_raw=268924             reply=271B  saving=99.9%    ← 无信息量
-read --anchor bytes_raw=52412（整个文件）   reply=2065B saving=96.1%    ← 有意义
+map           bytes_raw=449844（整个仓库）  reply=163B  saving=99.96%   ← 无信息量
+deps          bytes_raw=42581（整个文件）   reply=444B  saving=null     ← 已置 null，不再编数
+search        bytes_raw=276646             reply=680B  saving=99.75%   ← 无信息量
+read --anchor bytes_raw=78680（整个文件）   reply=850B  saving=98.92%   ← 有意义
 ```
+
+`deps` 的 `saving_pct` 现在是 `null`：它从来没打算把文件内容带回来，对位基线是
+`grep -n 'import\|from' FILE`，拿整文件当分母算出来的 99% 是恒等式、没有区分度。`dump` 同理。
 
 **任何"摘要 vs 全文"的比值都接近 100%。** 想比较哪个命令真的更值，看绝对值：
 
 ```
-map 43 tok · search 67 · deps 80 · read --anchor 516 · symbols 676
+map 41 tok · symbols 163 · search 170 · deps 111 · read --anchor 240
 ```
+
+（本仓库，`scripts/_e2e_check.py` 走真实 MCP stdio 协议实测的输出 token；
+`map`/`symbols`/`deps` 是 `tiny`，`read` 是 `normal --around 15`。`saving_pct` 对 `deps`/`dump` 已经置 `null` 了——
+它们压根不是"从全文里省出来的"，给个 99% 只是数字自我美化。）
 
 这条区分不是为了自我贬低，是因为一个 99% 的数字如果被当成"这个命令省了 99%"，
 用户会在该用绝对值的场合（比较工具）用错指标。
@@ -210,23 +229,21 @@ repo-cartographer --root ./my-project symbols "src/**/*.ts" --budget normal
 tiny    ## repo_cartographer/cli.py
           40 _mk_store                 # 表头只留路径；不带 files[]；续拉提示是 next 一句
 normal  ## repo_cartographer/cli.py [py] lines=393 symbols=15
-          40 _mk_store                 # 表头带语言/行数/符号数；带 files[]（只有 symbol_count）
-deep    同 normal 的表头；files[] 里同样只有 symbol_count，没有 symbols 数组
+          40 _mk_store                 # 表头带语言/行数/符号数；files[] 只有 [{"path": ...}]
+deep    同 normal 的表头；files[] 给完整字段 {path, lang, lines, symbol_count}
 ```
 
 ```json
 {
   "status": "ok",
   "query": "repo_cartographer/*.py",
-  "files": [
-    {"path": "repo_cartographer/cli.py", "lang": "py", "lines": 393, "symbol_count": 15}
-  ],
+  "files": [{"path": "repo_cartographer/__init__.py"}],
   "matched_files": 9,
   "files_returned": 3,
   "budget": "normal",
   "budget_bytes": 4000,
   "truncated": true,
-  "cost": {"bytes_raw": 169085, "bytes_this_reply": 2200, "tokens_this_reply": 550, "saving_pct": 98.7},
+  "cost": {"bytes_raw": 78680, "bytes_this_reply": 660, "tokens_this_reply": 165, "saving_pct": 99.16},
   "body": "## repo_cartographer/__init__.py [py] lines=35 symbols=1\n  21 __getattr__\n...",
   "next_range": null,
   "remaining": 6,
@@ -235,12 +252,17 @@ deep    同 normal 的表头；files[] 里同样只有 symbol_count，没有 sym
 }
 ```
 
-三个要点，`files[]` 的形态和旧版 README 记的不一样：
+（下面贴的是 `normal` 档；同一个 glob 换 `deep` 档时 `files[0]` 变成
+`{"path": …, "lang": "py", "lines": 35, "symbol_count": 1}`，`bytes_this_reply` 2,706 / `tokens_this_reply` 677。）
 
-- **`files[]` 里没有 `symbols` 数组**，只有 `symbol_count`。符号名已经在 `body` 里（`行号 名字` 一行一个），
-  再序列化一遍就是双写。
+四个要点，`files[]` 的形态和旧版 README 记的不一样：
+
+- **`files[]` 里从来没有 `symbols` 数组**（`symbol_count` 或什么都不给）。符号名已经在 `body` 里
+  （`行号 名字` 一行一个），再序列化一遍就是双写——deep 档光这一项曾占 10,964 B。
 - **`tiny` 档不带 `files[]`**：小预算要的是"在哪个文件"，`body` 已经给了。
-- **`tiny` 档的续拉提示是 `next` 一句话**，不是 `next_cursor` + `next_paths` 路径数组（后者在 tiny 档比正文还占地方）。
+- **`normal` 档的 `files[]` 只有 `path`**：`truncated`/`remaining` 给了却没清单属于信息不一致（违反铁律 5），
+  所以补一个最简清单，但不带 `lang`/`lines`/`symbol_count`。
+- **`tiny` 档的续拉提示是 `next` 一句话**，不是 `next_paths` 路径数组（后者在 tiny 档比正文还占地方）。
 
 ### `read` — 定点读
 
@@ -267,6 +289,13 @@ repo-cartographer --root ./my-project read src/server.ts --around 40
 `range` 是实际给出的行区间。`truncated: true` 表示预算把它切了——看 `range` 判断完整性，不要假设拿到了完整函数。
 锚点没精确命中时 `anchor_match` 会退化成 `text`，那一刻的 `range` 起点**不是**符号定义行。
 
+两种锚点都支持：符号名（`anchor_match: "exact"`）和**行号**（`anchor_match: "line"`，
+即 `--anchor 41`）。行号锚点是按 `next_range` 续拉所必需的——`next_range[0]` 就是个行号。
+
+遇到**单行比预算还宽**（minified JS、base64 内嵌资源、超长字符串）时，`next_range` 会是 `null`
+并附带 `wide_line` 说明（行号 / 字节数 / 替代方案）。这时二段拉救不了你，只能换 `deep` 或换读法——
+给个永远前进不了的 `next_range` 比直接说"做不到"更糟。
+
 ### `search` — 索引内检索
 
 ```bash
@@ -278,8 +307,16 @@ repo-cartographer --root ./my-project search "createServer" --budget tiny
 - 纯文本装得下 → `mode: "plain"`，直接回 `path:line:内容`（对齐 grep，最省）
 - 装不下 → `mode: "structured"`，`results` 数组承载数据，`body` 只留摘要
 
-同一个 query 换个预算档就会换形态——`BUDGETS` 在本仓库三档实测：tiny/plain 680 B、
-normal/structured 281 B、deep/plain 2,612 B。形态选错了不是 bug，是正文放不放得下的直接结果。
+**`tiny` 档强制 `plain`**：`structured` 的 `results` 每条约 100 B，1200 B 里装不下有意义的内容，
+而 tiny 的语义本来就是"给个方向"。同一个 query 换个预算档就会换形态——`BUDGETS` 在本仓库三档实测：
+
+| 档位 | mode | 回包 |
+|---|---|---|
+| `tiny` | plain | 680 B / 301 tok |
+| `normal` | structured | 282 B（body）/ 806 tok（整条响应） |
+| `deep` | plain | 3,139 B / 1,124 tok |
+
+形态不是"选"出来的，是正文放不放得下的直接结果。
 
 ```json
 {
@@ -314,46 +351,70 @@ normal/structured 281 B、deep/plain 2,612 B。形态选错了不是 bug，是�
 `impl` 除了位置还带 `body`——所以它是"实现本身"，拿到就不用再调 `read`。
 切片首尾的空行会被剥掉，但不会越过符号定义行（`[39,48]` 九行里四行是空行，现在收成 `[41,46]` 六行）。
 
-不带时 `impl: null`，`impl_skipped` 说明原因：
-`multi_file`（多文件都有同名定义）/ `no_symbol_match`（query 只是子串）/ `budget`（放不下）。
+拒绝给 `impl` 时有两种语义，**必须分清**：
+
+- **额度够、但这段确实不该给** → `impl: null` + `impl_skipped` 说明原因：
+  `multi_file`（多文件都有同名定义）/ `no_symbol_match`（query 只是子串）。
+- **空间真的不够** → `impl` 和 `impl_skipped` **两个字段整个不出现**。
+  因为 `impl:null` + `impl_skipped` 这 46 B 在 tiny 档会把本来就贴着 1200 B 的回包顶穿。
+  调用方拿到的语义是"这个预算档放不下实现"，隐含含义就是去用更大预算或 `read --anchor`。
 
 **实测**（真实 MCP 协议，本仓库 `budget_bytes`）：
 
 | 路线 | tokens |
 |---|---|
-| `search` + `read --anchor`（两次往返） | 574 + 429 = **1,003** |
-| `search --include-impl`（一次往返） | **574** |
-| 节省 | **42.8%** |
+| `search` + `read --anchor`（两次往返） | 527 + 601 = **1,128** |
+| `search --include-impl`（一次往返） | **679** |
+| 节省 | **39.8%** |
 
 上表省的不是 `impl.body` 的大小，而是**整个第二次回包**：`impl` 已经并进第一次的回包里，
-增量只有约 120 tok，而一次独立的 `read --anchor` 要 429 tok。
+增量约 152 tok（527 → 679），而一次独立的 `read --anchor` 要 601 tok。
 
-注意预算档：`budget_bytes` 在 `tiny` 下 `impl_skipped: "budget"`（回包 313 tok 已经越过 1200 B），
-要一次拿到实现用 `normal` 或 `deep`。
+> 这两个数是**代码一改就会漂**的：本轮实测就经历过 587/1,025 → 679/1,128（换的是 impl 的
+> 预算判定逻辑，与文档无关）。所以表里比的是"一次往返 vs 两次往返"，不是某个固定 token 数。
+
+注意预算档：`budget_bytes` 这类查询在 `tiny` 下会**整个没有 `impl` 键**（见上）——
+回包连同元数据已经贴着 1200 B，装不下实现。要一次拿到实现用 `normal`（1,341 B / 679 tok）
+或 `deep`（1,490 B / 690 tok）。这是"预算约束整个回包"的直接后果：`impl` 不是白送的，
+它得从同一个 cap 里挤。
 
 `impl` 的窗口按**符号边界**截断，不是固定行数：短函数不会连带后面几个函数。
 
 ### `dump` — 全量图落盘
 
 ```bash
+repo-cartographer --root ./my-project dump                      # 默认 <root>/.repo-cartographer-map.json
 repo-cartographer --root ./my-project dump --out codebase.map.tsv
 ```
 
 **这是唯一输出全量的命令，而它不把内容送进上下文，只写文件。** 需要全图时，dump 出来再用 grep/awk 在文件上查——那条链路里没有 `tokens_this_reply`，因为一切发生在你的 shell 里。
 
+不给 `--out` 时产物落在 **`<root>/.repo-cartographer-map.json`**，即"被索引的那个项目"里，
+不是进程当前目录。索引描述的是 `root`，产物就该跟着 `root`。
+
 ```json
 {
-  "out": "codebase.map.tsv",
-  "files": 27,
-  "symbols": 564,
-  "json_bytes": 41236,
-  "cost": {"bytes_raw": 403908, "bytes_this_reply": 192, "tokens_this_reply": 53, "saving_pct": 99.95}
+  "out": "/path/to/my-project/.repo-cartographer-map.json",
+  "files": 29,
+  "symbols": 603,
+  "json_bytes": 44194,
+  "truncated": false,
+  "cost": {
+    "bytes_raw": 450088,
+    "bytes_this_reply": 207,
+    "tokens_this_reply": 56,
+    "saving_pct": null,
+    "saving_pct_note": "unset: dump 只写盘不返内容，saving 是恒等式"
+  }
 }
 ```
 
-**`tokens_this_reply` 不是 0**——这条回包自己也占约 190 B / 50 tok（只有一句统计和路径）。
-dump 的意义不在于这条回包是 0，而在于 `json_bytes`（这里 41 KB）留在了磁盘上、**没有进上下文**：
-全量图换成"一条 185 字节的确认"。要 0 成本就得别调它。
+**`tokens_this_reply` 不是 0，`saving_pct` 是 `null`。** 这条回包自己也占 207 B / 56 tok（只有一句统计和路径），
+而它的 `saving_pct` 被显式置 `null` 并附一句 `saving_pct_note`——因为 dump 的 `bytes_raw` 是整仓库、
+`body` 是一条确认，`1 - 207/450088` 是个恒等式，没有信息量。
+
+dump 的意义在于 `json_bytes`（这里 44 KB）留在了磁盘上、**没有进上下文**：
+全量图换成一条两百来字节的确认。要 0 成本就得别调它。
 
 ### `deps` — import 依赖
 
@@ -374,9 +435,9 @@ repo-cartographer --root ./my-project deps src/server.ts --budget normal
   ],
   "count": 3,
   "resolved_count": 2,
-  "cost": {"bytes_raw": 57098, "bytes_this_reply": 322, "tokens_this_reply": 81,
+  "cost": {"bytes_raw": 42581, "bytes_this_reply": 444, "tokens_this_reply": 111,
            "saving_pct": null,
-           "saving_pct_note": "unset: 对位基线是 grep -n import（实测 967B），deps 回包 1009B"}
+           "saving_pct_note": "unset: 对位基线是 grep -n import（967B），deps 回包 1009B，不省反亏"}
 }
 ```
 
@@ -384,10 +445,61 @@ repo-cartographer --root ./my-project deps src/server.ts --budget normal
 
 **注意 `saving_pct` 是 `null` 而不是 99%。** 早先它报 99.44%（分母是整个文件），
 但对位基线不是「整读文件」——你要看 import 会用 `grep -n "import\|from" file`，那只有 967B，
-而 deps 的完整回包是 1,009B，**实际比 grep 还贵 42B**。
+而 deps 的完整回包是 1,009B，**实际比 grep 还贵 42B**。本仓库实测也一样：
+`rg -n "^\s*(import|from)" repo_cartographer/mcp_server.py` 是 429 B / 107 tok，
+`deps` 回包 444 B / 111 tok。
 
 deps 的价值在**解析出的项目内依赖**（`resolved` 那一列），不在省 token。给个会误导的百分比，
 不如给 `null` 加一句实话。`dump` 同理——它的 saving 是恒等式。
+
+#### `--reverse`：反查「谁 import 了我」
+
+改代码前最该问的不是"我依赖了谁"，而是"**谁会因为我改动而崩**"。`--reverse` 直接回答后者。
+
+```bash
+repo-cartographer --root . deps repo_cartographer/store.py --reverse              # 直接依赖者
+repo-cartographer --root . deps repo_cartographer/tokens.py --reverse --depth 2  # 再往上追一层
+```
+
+MCP 对应 `cartographer_deps` 的 `reverse: true` / `depth: 1`（`depth` 上限 5）。
+
+本仓库实测（`normal` 档）：
+
+```json
+{
+  "status": "ok",
+  "path": "repo_cartographer/store.py",
+  "reverse": true,
+  "depth": 1,
+  "count": 8,
+  "truncated": false,
+  "budget": "normal",
+  "cost": {"bytes_raw": 464114, "bytes_this_reply": 479, "tokens_this_reply": 122,
+           "saving_pct": null,
+           "saving_pct_note": "unset: 对位基线是 grep -rn 反查，不是整读仓库；reverse 的价值在解析出的依赖"},
+  "body": "# deps --reverse repo_cartographer/store.py  depth=1  count=8\n## 第 1 层（8 个）\n  repo_cartographer/__init__.py  <- .store\n  repo_cartographer/cli.py  <- .store\n...",
+  "dependents": [
+    {"path": "repo_cartographer/__init__.py", "imports": ".store", "depends_on": "repo_cartographer/store.py"},
+    {"path": "repo_cartographer/cli.py", "imports": ".store", "depends_on": "repo_cartographer/store.py"}
+  ],
+  "layers": [8]
+}
+```
+
+三条必须知道的语义：
+
+- **没人 import 它时是 `count: 0` + `status: "ok"`，不是 `not_found`。**
+  "文件存在但没人依赖"和"文件不存在"是两件完全不同的事，混成一个状态会让调用方误判。
+  实测 `deps repo_cartographer/__main__.py --reverse` → `status: ok, count: 0`。
+- **文件真不存在才是 `not_found`**，并给 `near_paths` 候选（铁律 5）。
+- **`saving_pct` 同样是 `null`**：对位基线是 `grep -rn` 反查，不是"整读仓库"；`--reverse` 的价值在
+  **解析出的依赖图**（跨文件、相对路径、别名都算好了），不在省 token。
+
+分层实测（`tokens.py`）：`depth=1` 有 **4** 个直接依赖者，`depth=2` 涨到 **19** 个，
+第 2 层一下多出 15 个——所以"我只改了一个底层模块"这句话，在 depth=2 上通常才是真的。
+
+`dependents[]` 与 `layers[]` 只在 `normal` / `deep` 档给；`tiny` 档只有 `body`
+（正文里已经是分层的 `路径 <- import 串` 清单，结构化副本是同一份数据的第二遍）。
 
 ---
 
@@ -426,7 +538,7 @@ deps 的价值在**解析出的项目内依赖**（`resolved` 那一列），不
 | 找某个定义在哪 | `symbols --budget tiny` → 命中后 `read --anchor` | 两步通常比一次 `read` 更省 |
 | 要改某个函数 | `read --anchor NAME --budget normal` | 通常够，不够再 `--around` 放大 |
 | 要看整个文件 | `read --budget deep` | 仍可能 `truncated`，看 `range` |
-| 重构前摸影响面 | `deps` | `resolved: null` 的部分说明得靠 grep 兜底 |
+| 重构前摸影响面 | `deps --reverse --depth 2` | 正向查"我依赖谁"，反向查"谁会被我炸" |
 
 ---
 
@@ -440,13 +552,14 @@ deps 的价值在**解析出的项目内依赖**（`resolved` 那一列），不
 
 | 策略 | 单轮开销 | 跨 R 轮 | R=12 时的形态 |
 |---|---|---|---|
-| `cartographer` | 常数（~1.2–2.2K tok） | **O(R)** | 只回摘要和切片，规模无关 |
+| `cartographer` | 常数（~1.3K tok） | **O(R)** | 只回摘要和切片，规模无关 |
 | `naive`（grep + 定点读） | 随仓库线性涨 | **O(R)** | 便宜，但要靠多轮试错 |
 | `naive-full`（全量 map 进上下文） | 等于整个仓库 | **O(R²)** | 第 k 轮历史里躺着 k−1 份仓库快照 |
 
-`cartographer` 的绝对开销落在 **1,200–2,300 tokens 区间内，与仓库规模无显著相关**（三个规模实测 1,904 / 1,262 / 2,244）。这才是它值得存在的理由——不是"省了多少百分比"，是**开销与仓库规模解耦**。
+`cartographer` 的绝对开销在**千级 tok**，与仓库规模无显著相关（三个规模实测 1,310 / 1,262 / 2,244）。这才是它值得存在的理由——不是"省了多少百分比"，是**开销与仓库规模解耦**。
 
-> 严格说它不是"完全不变"：仓库大了，`map` 里的目录行和顶部文件名会多一些，所以 1,904 → 1,262 → 2,244 有轻微波动。但这是常数级的波动，而 `naive` 是线性的、`naive-full` 是二次的。
+> 严格说它不是"完全不变"：仓库大了，`map` 里的目录行和热点文件名会多一些，所以 1,310 → 1,262 → 2,244 有轻微波动。但这是常数级的波动，而 `naive` 是线性的、`naive-full` 是二次的。
+> 本仓库那一档是**每次改代码就会变**的数字：加一个文件、改一个函数都会动它。所以它的量级可比，绝对值不必当真。
 
 ### 测量：三个规模 × 四档轮数
 
@@ -455,14 +568,14 @@ deps 的价值在**解析出的项目内依赖**（`resolved` 那一列），不
 > **但方向和数量级是可靠的**——133 万 vs 2,244 是三个数量级的差距，
 > 换任何分词器都推翻不了。`bytes` 那一列是实测的。
 
-本仓库（25 文件，单轮全量 89,353 tok，**装得下**）：
+本仓库（30 文件，单轮全量 139,562 tok，**装得下**）：
 
 | R | `naive-full` 累计 | `naive` 累计 | `cartographer` | 倍数 |
 |---|---|---|---|---|
-| 3 | 53.6 万 | 13.0 万 | 1,904 | 282× |
-| 6 | 187.6 万 | 26.1 万 | 1,904 | 986× |
-| 12 | 697.0 万 | 52.2 万 | 1,904 | 3,660× |
-| 30 | 4,154.9 万 | 130.5 万 | 1,904 | 21,822× |
+| 3 | 83.7 万 | 19.8 万 | 1,310 | 639× |
+| 6 | 293.1 万 | 39.5 万 | 1,310 | 2,237× |
+| 12 | 1,088.6 万 | 79.0 万 | 1,310 | 8,310× |
+| 30 | 6,489.6 万 | 197.6 万 | 1,310 | 49,539× |
 
 zod（591 文件，单轮全量 1,326,210 tok，**装不下**）：
 
@@ -490,25 +603,27 @@ openai SDK（1,379 文件，单轮全量 2,680,658 tok，**装不下**）：
 
 | 仓库 | 单轮全量 | 200K 窗口装得下？ | 超窗倍数 |
 |---|---|---|---|
-| 25 文件 | 89,353 tok | ✅ | — |
+| 30 文件（本仓库） | 139,562 tok | ✅ | — |
 | 591 文件 | 1,326,210 tok | ❌ | 6.6× |
 | 1,379 文件 | 2,680,658 tok | ❌ | 13.4× |
 
 中仓库单轮就要 133 万 token，是 200K 窗口的 6.6 倍。主流模型**第一步就爆了**。这时候讨论"省 99% 还是 99.5%"没有意义——`naive-full` 从来就不是一个能用的策略，所谓"省"是在跟一个不存在的基线比。
 
-小仓库看不出来，是因为 89K token 塞得下，重发十几轮也扛得住。**阈值在中间某处，越过去就回不来了。**
+小仓库看不出来，是因为 14 万 token 塞得下，重发十几轮也扛得住。**阈值在中间某处，越过去就回不来了。**
 
 ### 单工具粒度（本仓库，E2E 实测）
 
-| 命令 | saving_pct | 未裁剪时 | 实际回包 |
-|---|---|---|---|
-| `map` | 99.64% | 329,101 B | 299 tok |
-| `symbols` | 98.29% | 33,774 B | 145 tok |
-| `read --anchor` | 97.48% | 33,774 B | 240 tok |
-| `search` | 99.32% | 174,782 B | 304 tok |
-| `deps` | `null` | 57,098 B | 81 tok |
+| 命令 | saving_pct | bytes_raw | bytes_this_reply | tokens_this_reply |
+|---|---|---|---|---|
+| `map`（tiny） | 99.96% | 458,205 B | 163 B | 41 |
+| `symbols`（tiny） | 99.16% | 78,680 B | 660 B | 165 |
+| `read --anchor`（normal，around=15） | 98.92% | 78,680 B | 850 B | 240 |
+| `search`（tiny） | 99.76% | 285,007 B | 680 B | 170 |
+| `deps`（tiny） | `null` | 43,695 B | 444 B | 111 |
 
 这些数字来自 `scripts/_e2e_check.py`，走的是真实 MCP stdio 协议，不是直接调函数。
+注意 `bytes_raw` 是"这条命令的对位基线"，不是同一个数——`symbols`/`read` 是命中/单文件的字节，
+`search`/`map` 是整个仓库的字节。**不同命令的 `saving_pct` 不能横向比**，要比绝对值那两列。
 
 ### 复现
 
@@ -520,7 +635,11 @@ python scripts/bench.py --root <目标仓库> --rounds 3,6,12,30
 python scripts/bench.py --scale-sweep --roots <A> <B> <C> --rounds 3,6,12,30
 ```
 
-**建索引是一次性成本**：25 文件 35ms / 591 文件 750ms / 1,379 文件 1,382ms。之后增量更新，无变化时全跳过（实测 8.8ms / 25 文件）。
+**建索引是一次性成本**：591 文件 750ms / 1,379 文件 1,382ms（历史实测）。之后增量更新，无变化时全跳过。
+
+本机当前实测（本仓库 30 文件）：首次 `index` 45 ms，索引文件 1,753,088 B（1.67 MB）；
+再跑一次 `files=30 / indexed=1 / skipped=29 / elapsed_ms=42`——只有改过的那一个文件重抽符号。
+索引大小是符号 + FTS 的固定开销，与源码字节数同阶。
 
 ### 已知局限
 
@@ -557,7 +676,7 @@ python scripts/bench.py --scale-sweep --roots <A> <B> <C> --rounds 3,6,12,30
 - **不能替代 grep。** `search` 命中的是"这里可能有"，且只搜索引覆盖的文本。要精确文本匹配、正则、跨行匹配，仍然用 grep/ripgrep。
 - **预算是按字节切的。** 切点可能落在一个函数中间。`truncated: true` 意味着你得结合 `range` 判断拿到的是不是完整逻辑单元。这是"硬上限"的直接代价。
 - **动态 import 解析不出来。** `importlib`、`getattr`、模板拼接、别名映射都返回 `resolved: null`。这是老实承认，不是 bug。
-- **26 种语言之外的东西当普通文件处理。** 有扩展名但没覆盖的语言，索引会记文件、不抽符号。
+- **25 种语言（34 个后缀）之外的东西当普通文件处理。** 有扩展名但没覆盖的语言，索引会记文件、不抽符号。
 - **大仓库的 `index` 内存占用与文件数线性相关。** 默认 `max_files=20000` 上限，超了会截断扫描范围——这是保护，但也意味着超大 monorepo 需要分目录分别索引。
 
 ---
@@ -568,34 +687,52 @@ python scripts/bench.py --scale-sweep --roots <A> <B> <C> --rounds 3,6,12,30
 
 | 任务 | 不用它 | 用它 | 结果 |
 |---|---|---|---|
-| 已知符号名，要那段实现（`read --anchor`） | 4,732 | **470** | **省 90%** ✅ |
-| 改代码前查影响面（`deps`） | 242 | **81** | 省 67% ✅ |
-| 首次摸底，25 文件（`map`） | 142 | **41** | **省 71%** ✅ |
-| 首次摸底，591 文件（`map`） | 886 | **339** | **省 62%** ✅ |
-| 只想要行号，不打算看实现 | **38** | 207 | **亏 5.5 倍** ⚠️ |
-| 模糊关键词 → **拿到实现**（完整任务） | 3,257 | **502** | **省 85%** ✅ |
+| 已知符号名 + 要那段实现 | 307 | **574** | **亏 1.9 倍** ⚠️ |
+| 改代码前查影响面（`deps`） | 107 | **243** | **亏 2.3 倍** ⚠️ |
+| 首次摸底，本仓库（`map`） | 174 | **106** | 省 39% ✅ |
+| 首次摸底，591 文件（`map`） | 886 | **339** | 省 62% ✅ |
+| 只想要行号，不打算看实现 | 243 | **301** | **亏 1.2 倍** ⚠️ |
+| 模糊关键词 → **拿到实现**（完整任务） | 757 | **574** | 省 24% ✅ |
+
+口径（本仓库实测，基线是 `rg`，"我们"= 真实 MCP 回包 token，全部按 `bytes/4` 换算）：
+
+- **已知符号名**：基线 = `rg -n budget_bytes`（243 tok）+ 读那 6 行实现（64）= **307**；
+  `search --include-impl` 一次往返 **574**。**单文件、短符号的时候它输给 `rg` + `sed`。**
+  它赢的场景是"符号定义唯一但调用点散在十几个文件"——那时 `rg -l` 帮你筛不出该读哪一段。
+- **`deps`**：基线 = `rg -n "^\\s*(import|from)" 那个文件`（107）；`deps` 回包 243。
+  它的价值在 `resolved` 那一列（项目内路径解析），**不在省 token**。
+- **`map`**：基线 = 一份 `find` 清单（32 文件 / 174 tok）；`map tiny` 106 tok。
+  文件越多越值：591 文件时是 886 → 339。
+- **只想要行号**：`rg -n BUDGETS` 243（命中多）；`search` 301。命中少的时候差距更难看。
+
+**这一版表格把口径换成了「同一条信息的等价做法」，不是「整文件 vs 切片」。**
+旧版写"省 90%"用的是"整读 4,732 tok"当分母，那是拿最贵的做法当基线，等于自证式算命。
 
 ### 为什么 `search` 单步赢不了 grep
 
 **这是 MCP 协议的结构性成本，不是实现问题。** 实测：
 
-| 工具 | 内层 text | MCP 外层 | 包裹开销 |
+| 工具 | 内层 text | 整条响应 | 包裹开销 |
 |---|---|---|---|
-| `search` | 176 tok | 207 tok | 31 tok |
-| `map` | 80 tok | 108 tok | 28 tok |
-| `symbols` | 267 tok | 315 tok | 48 tok |
+| `search` | 240 tok | 301 tok | 61 tok |
+| `map` | 80 tok | 106 tok | 25 tok |
+| `symbols` | 245 tok | 289 tok | 44 tok |
+| `read` | 266 tok | 430 tok | 163 tok |
+| `deps` | 194 tok | 243 tok | 49 tok |
 
-`{"content":[{"type":"text","text":"<再序列化一次的 JSON>"}]}` 这层包装必须存在，
-固定吃 28–48 tok，与内容多少无关。加上 `cost` 约 23 tok（铁律 4 要求自证，不能删），
-**小结果集上固定开销约 64 tok，而 `grep` 裸跑是 0。** 命中只有 6 条时数学上不可能赢。
+`{"jsonrpc":"2.0","id":N,"result":{"content":[{"type":"text","text":"<再序列化一次的 JSON>"}]}}`
+这层包装必须存在，固定吃 25–61 tok，与内容多少无关（`read` 的 163 tok 是它自己的
+`content` 已经很长、外层又转义了一遍）。加上 `cost` 三件套与 `status`/`budget` 等控制字段，
+**小结果集上固定开销约 60–90 tok，而 `rg` 裸跑是 0。** 命中只有个位数时数学上不可能赢。
 
 ### 所以正确的用法是分工
 
 | 你的意图 | 用哪个 |
 |---|---|
 | 只记得一个词，不知道在哪 | **直接 `grep -rn`** |
-| 知道大概位置，要找实现 | `symbols` → `read --anchor`（主力） |
-| 想知道改 A 会不会影响 B | `deps` |
+| 知道符号名，要**实现** | **`search --include-impl`（一次往返，最省）** |
+| 知道文件路径，要某段 | `symbols` → `read --anchor` |
+| 想知道改 A 会不会影响 B | `deps A --reverse --depth 2` |
 | 第一次进陌生仓库 | `map`（≥50 文件收益明显） |
 
 **`search` 只在「搜完还要读实现」时用。** 纯看命中，grep 更便宜。
@@ -609,8 +746,10 @@ python scripts/bench.py --scale-sweep --roots <A> <B> <C> --rounds 3,6,12,30
 按"先修最疼的"排，不按功能性感度排。
 
 - [ ] **`watch`** — 常驻监视变更，免掉手动 `index`。索引不预热的痛苦目前排第一。
-- [ ] **符号边界切分** — 预算切点对齐到完整函数，而不是字节数。直接缓解"半个函数"问题。
-- [ ] **`deps --reverse`** — 反查谁 import 了我，用于改动影响面评估。当前只能单向查。
+- [x] **符号边界切分** — ✅ 1.1.0 完成：`--include-impl` 与 `read --around` 的窗口都按符号边界截断，
+      首尾空行剥掉但不越过定义行。剩下"预算切点对齐全库所有命令"仍在推进。
+- [x] **`deps --reverse`** — ✅ 1.1.0 完成：`--reverse` / `--depth N`（上限 5），
+      输出 `dependents[]` + `layers[]`，`count: 0` 与 `not_found` 严格区分。
 - [ ] **`map --group-by dir`** — 按目录聚合，长仓库的 map 在 `tiny` 下仍然偏挤。
 - [ ] **MCP `notifications/progress`** — 长索引过程上报进度，否则大仓库上调用方只能干等。
 - [ ] **`bench.py --repos`** — 多仓库矩阵，输出可复现 JSON。README 的 `<待填>` 靠它。
