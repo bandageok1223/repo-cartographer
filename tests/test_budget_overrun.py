@@ -126,6 +126,34 @@ class BudgetOverrunTest(unittest.TestCase):
                 for k in ("bytes_raw", "tokens_this_reply", "saving_pct"):
                     self.assertIn(k, cost, f"{budget}: cost 缺 {k}")
 
+    def test_saving_pct_none_carries_note(self):
+        """saving_pct 为 null 时必须说明原因。
+
+        deps 和 dump 的 saving_pct 是 null——它们的分母（整文件/整仓库）
+        不是真实对位基线，报个 99% 属于用数字自我美化：
+          deps 对位 `grep -n import` 实测 967B，deps 回包 1009B，不省反亏
+          dump 的 saving 是恒等式
+        但 null 不能是无声的，必须带 saving_pct_note（铁律 5）。
+        """
+        for name, res in (
+            ("deps", cmd.cmd_deps(self.store, "src/mod_0.py", "normal")),
+            ("dump", cmd.cmd_dump(self.store, out=None, budget="normal")),
+        ):
+            cost = res.get("cost") or {}
+            if cost.get("saving_pct") is None:
+                self.assertIn(
+                    "saving_pct_note", cost,
+                    f"{name}: saving_pct 为 null 却没给原因")
+
+    def test_deps_tiny_omits_imports_array(self):
+        """deps 的 tiny 档不带 imports 数组——它与 body 是同一份数据。"""
+        tiny = cmd.cmd_deps(self.store, "src/mod_0.py", "tiny")
+        normal = cmd.cmd_deps(self.store, "src/mod_0.py", "normal")
+        self.assertNotIn("imports", tiny,
+                         "tiny 档不该带 imports：它和 body 重复，会顶穿 1200B")
+        self.assertIn("imports", normal,
+                      "normal 档要保留 imports，调用方需要机器可读的依赖列表")
+
 
 if __name__ == "__main__":
     unittest.main()

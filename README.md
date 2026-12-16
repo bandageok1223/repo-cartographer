@@ -374,11 +374,20 @@ repo-cartographer --root ./my-project deps src/server.ts --budget normal
   ],
   "count": 3,
   "resolved_count": 2,
-  "cost": {"bytes_raw": 16218, "tokens_this_reply": 164, "saving_pct": 99.0}
+  "cost": {"bytes_raw": 57098, "bytes_this_reply": 322, "tokens_this_reply": 81,
+           "saving_pct": null,
+           "saving_pct_note": "unset: 对位基线是 grep -n import（实测 967B），deps 回包 1009B"}
 }
 ```
 
 `resolved: null` 与 `near_paths` 一样，是铁律 5 的产物：外部包、动态拼接路径、解析不到的库内路径都老实承认。
+
+**注意 `saving_pct` 是 `null` 而不是 99%。** 早先它报 99.44%（分母是整个文件），
+但对位基线不是「整读文件」——你要看 import 会用 `grep -n "import\|from" file`，那只有 967B，
+而 deps 的完整回包是 1,009B，**实际比 grep 还贵 42B**。
+
+deps 的价值在**解析出的项目内依赖**（`resolved` 那一列），不在省 token。给个会误导的百分比，
+不如给 `null` 加一句实话。`dump` 同理——它的 saving 是恒等式。
 
 ---
 
@@ -497,7 +506,7 @@ openai SDK（1,379 文件，单轮全量 2,680,658 tok，**装不下**）：
 | `symbols` | 98.29% | 33,774 B | 145 tok |
 | `read --anchor` | 97.48% | 33,774 B | 240 tok |
 | `search` | 99.32% | 174,782 B | 304 tok |
-| `deps` | 98.92% | 41,008 B | 111 tok |
+| `deps` | `null` | 57,098 B | 81 tok |
 
 这些数字来自 `scripts/_e2e_check.py`，走的是真实 MCP stdio 协议，不是直接调函数。
 
@@ -560,7 +569,7 @@ python scripts/bench.py --scale-sweep --roots <A> <B> <C> --rounds 3,6,12,30
 | 任务 | 不用它 | 用它 | 结果 |
 |---|---|---|---|
 | 已知符号名，要那段实现（`read --anchor`） | 4,732 | **470** | **省 90%** ✅ |
-| 改代码前查影响面（`deps`） | 319 | **81** | **省 75%** ✅ |
+| 改代码前查影响面（`deps`） | 242 | **81** | 省 67% ✅ |
 | 首次摸底，25 文件（`map`） | 142 | **41** | **省 71%** ✅ |
 | 首次摸底，591 文件（`map`） | 886 | **339** | **省 62%** ✅ |
 | 只想要行号，不打算看实现 | **38** | 207 | **亏 5.5 倍** ⚠️ |

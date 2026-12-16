@@ -1188,6 +1188,13 @@ def cmd_dump(store, out=None, budget="normal") -> dict:
         f"note=全量已落盘，别把它塞进上下文"
     )
     body, truncated = _fit(summary, budget)
+    # dump 的 saving_pct 也是恒等式：它按定义就不把内容送进上下文，
+    # 分母又是整个仓库，所以永远是 99.9x%。这个数字不证明它比谁好，
+    # 只证明"写文件 ≠ 读文件"。置 null，别让它冒充性能指标。
+    dump_cost = cost_of(body, total_raw)
+    dump_cost["saving_pct"] = None
+    dump_cost["saving_pct_note"] = (
+        "unset: dump 只写盘不返内容，saving 是恒等式")
     return {
         "status": "ok",
         "out": str(out_path),
@@ -1196,7 +1203,7 @@ def cmd_dump(store, out=None, budget="normal") -> dict:
         "json_bytes": utf8_len(data),
         "budget": str(budget),
         "truncated": truncated,
-        "cost": cost_of(body, total_raw),
+        "cost": dump_cost,
         "body": body,
     }
 
@@ -1330,14 +1337,37 @@ def cmd_deps(store, path, budget="normal") -> dict:
 
     total = _file_bytes(store, path)
     body, truncated = _fit("\n".join(lines), budget)
-    return {
+
+    # ------------------------------------------------------------------
+    # deps 的 saving_pct 置 null，并说明原因。
+    #
+    # 实测：deps 报 saving 99.44%（分母=整个文件 57,098B），
+    # 但对位基线不是"整读文件"——用户要看 import 会用
+    # `grep -n "import\|from" file`，那只有 967B。
+    # 而 deps 的完整回包是 1,009B，**实际比 grep 贵 42B**。
+    #
+    # 继续报 99% 属于用数字自我美化：它回答的是"我少读了多少文件"，
+    # 不是"比替代方案好在哪"。宁可给 null，也不给一个会误导的百分比。
+    # deps 的真实价值在"解析出了哪些项目内依赖"（resolved），不在省 token。
+    # ------------------------------------------------------------------
+    cost = cost_of(body, total)
+    cost["saving_pct"] = None
+    cost["saving_pct_note"] = (
+        "unset: 对位基线是 grep -n import（967B），deps 回包 1009B，不省反亏"
+    )
+    result = {
         "status": "ok",
         "path": path,
-        "imports": resolved,
-        "count": len(resolved),
-        "resolved_count": len(resolved) - len(unresolved),
         "truncated": truncated,
-        "budget": str(budget),
-        "cost": cost_of(body, total),
+        "cost": cost,
         "body": body,
     }
+    # imports 数组与 body 是同一份数据（body 里就是 `raw -> resolved` 逐行）。
+    # 实测 imports 占 427B、body 333B，tiny 档合计把回包顶到 1302B 超预算。
+    # tiny 的语义是"给我方向"，机器可读副本交给 normal/deep。
+    if budget != "tiny":
+        result["imports"] = resolved
+    result["count"] = len(resolved)
+    result["resolved_count"] = len(resolved) - len(unresolved)
+    result["budget"] = str(budget)
+    return result

@@ -1,0 +1,318 @@
+{
+ "root": "C:\\Users\\OK bandage\\AppData\\Local\\Temp\\rc-cartographer-uvp4h8r5\\sample_project",
+ "files": [
+  {
+   "path": "README.md",
+   "lang": "doc",
+   "bytes": 2610,
+   "lines": 3,
+   "symbols": [
+    {
+     "name": "说明",
+     "line": 1
+    }
+   ]
+  },
+  {
+   "path": "src/mod_0.py",
+   "lang": "py",
+   "bytes": 300,
+   "lines": 21,
+   "symbols": [
+    {
+     "name": "func_0_alpha",
+     "line": 1
+    },
+    {
+     "name": "func_0_beta_0",
+     "line": 5
+    },
+    {
+     "name": "func_0_beta_1",
+     "line": 8
+    },
+    {
+     "name": "func_0_beta_2",
+     "line": 11
+    },
+    {
+     "name": "func_0_beta_3",
+     "line": 14
+    },
+    {
+     "name": "func_0_beta_4",
+     "line": 17
+    },
+    {
+     "name": "func_0_beta_5",
+     "line": 20
+    }
+   ]
+  },
+  {
+   "path": "src/mod_1.py",
+   "lang": "py",
+   "bytes": 300,
+   "lines": 21,
+   "symbols": [
+    {
+     "name": "func_1_alpha",
+     "line": 1
+    },
+    {
+     "name": "func_1_beta_0",
+     "line": 5
+    },
+    {
+     "name": "func_1_beta_1",
+     "line": 8
+    },
+    {
+     "name": "func_1_beta_2",
+     "line": 11
+    },
+    {
+     "name": "func_1_beta_3",
+     "line": 14
+    },
+    {
+     "name": "func_1_beta_4",
+     "line": 17
+    },
+    {
+     "name": "func_1_beta_5",
+     "line": 20
+    }
+   ]
+  },
+  {
+   "path": "src/mod_2.py",
+   "lang": "py",
+   "bytes": 300,
+   "lines": 21,
+   "symbols": [
+    {
+     "name": "func_2_alpha",
+     "line": 1
+    },
+    {
+     "name": "func_2_beta_0",
+     "line": 5
+    },
+    {
+     "name": "func_2_beta_1",
+     "line": 8
+    },
+    {
+     "name": "func_2_beta_2",
+     "line": 11
+    },
+    {
+     "name": "func_2_beta_3",
+     "line": 14
+    },
+    {
+     "name": "func_2_beta_4",
+     "line": 17
+    },
+    {
+     "name": "func_2_beta_5",
+     "line": 20
+    }
+   ]
+  },
+  {
+   "path": "src/mod_3.py",
+   "lang": "py",
+   "bytes": 300,
+   "lines": 21,
+   "symbols": [
+    {
+     "name": "func_3_alpha",
+     "line": 1
+    },
+    {
+     "name": "func_3_beta_0",
+     "line": 5
+    },
+    {
+     "name": "func_3_beta_1",
+     "line": 8
+    },
+    {
+     "name": "func_3_beta_2",
+     "line": 11
+    },
+    {
+     "name": "func_3_beta_3",
+     "line": 14
+    },
+    {
+     "name": "func_3_beta_4",
+     "line": 17
+    },
+    {
+     "name": "func_3_beta_5",
+     "line": 20
+    }
+   ]
+  },
+  {
+   "path": "src/mod_4.py",
+   "lang": "py",
+   "bytes": 300,
+   "lines": 21,
+   "symbols": [
+    {
+     "name": "func_4_alpha",
+     "line": 1
+    },
+    {
+     "name": "func_4_beta_0",
+     "line": 5
+    },
+    {
+     "name": "func_4_beta_1",
+     "line": 8
+    },
+    {
+     "name": "func_4_beta_2",
+     "line": 11
+    },
+    {
+     "name": "func_4_beta_3",
+     "line": 14
+    },
+    {
+     "name": "func_4_beta_4",
+     "line": 17
+    },
+    {
+     "name": "func_4_beta_5",
+     "line": 20
+    }
+   ]
+  },
+  {
+   "path": "src/mod_5.py",
+   "lang": "py",
+   "bytes": 300,
+   "lines": 21,
+   "symbols": [
+    {
+     "name": "func_5_alpha",
+     "line": 1
+    },
+    {
+     "name": "func_5_beta_0",
+     "line": 5
+    },
+    {
+     "name": "func_5_beta_1",
+     "line": 8
+    },
+    {
+     "name": "func_5_beta_2",
+     "line": 11
+    },
+    {
+     "name": "func_5_beta_3",
+     "line": 14
+    },
+    {
+     "name": "func_5_beta_4",
+     "line": 17
+    },
+    {
+     "name": "func_5_beta_5",
+     "line": 20
+    }
+   ]
+  },
+  {
+   "path": "src/mod_6.py",
+   "lang": "py",
+   "bytes": 300,
+   "lines": 21,
+   "symbols": [
+    {
+     "name": "func_6_alpha",
+     "line": 1
+    },
+    {
+     "name": "func_6_beta_0",
+     "line": 5
+    },
+    {
+     "name": "func_6_beta_1",
+     "line": 8
+    },
+    {
+     "name": "func_6_beta_2",
+     "line": 11
+    },
+    {
+     "name": "func_6_beta_3",
+     "line": 14
+    },
+    {
+     "name": "func_6_beta_4",
+     "line": 17
+    },
+    {
+     "name": "func_6_beta_5",
+     "line": 20
+    }
+   ]
+  },
+  {
+   "path": "src/mod_7.py",
+   "lang": "py",
+   "bytes": 300,
+   "lines": 21,
+   "symbols": [
+    {
+     "name": "func_7_alpha",
+     "line": 1
+    },
+    {
+     "name": "func_7_beta_0",
+     "line": 5
+    },
+    {
+     "name": "func_7_beta_1",
+     "line": 8
+    },
+    {
+     "name": "func_7_beta_2",
+     "line": 11
+    },
+    {
+     "name": "func_7_beta_3",
+     "line": 14
+    },
+    {
+     "name": "func_7_beta_4",
+     "line": 17
+    },
+    {
+     "name": "func_7_beta_5",
+     "line": 20
+    }
+   ]
+  }
+ ],
+ "stats": {
+  "root": "C:\\Users\\OK bandage\\AppData\\Local\\Temp\\rc-cartographer-uvp4h8r5\\sample_project",
+  "db": "C:\\Users\\OKBAND~1\\AppData\\Local\\Temp\\rc-cartographer-uvp4h8r5\\index.db",
+  "files": 9,
+  "symbols": 57,
+  "bytes": 5010,
+  "db_bytes": 189336,
+  "langs": {
+   "py": 8,
+   "doc": 1
+  },
+  "fts": true
+ }
+}

@@ -486,7 +486,18 @@ def assert_cost_shape(case: unittest.TestCase, result: dict, where: str = "") ->
         case.assertIn(field, cost, f"{tag}cost 缺少 {field}")
     case.assertIsInstance(cost["bytes_raw"], int, f"{tag}cost.bytes_raw 必须是 int")
     case.assertIsInstance(cost["tokens_this_reply"], int, f"{tag}cost.tokens_this_reply 必须是 int")
-    case.assertIsInstance(cost["saving_pct"], (int, float), f"{tag}cost.saving_pct 必须是数字")
+    # saving_pct 允许 None，表示"这个命令的节省比例不可比"。
+    # 实测：deps 报 99.44%（分母=整个文件），但对位基线是 grep -n import（967B），
+    # deps 回包 1009B —— 实际比 grep 还贵。dump 的 saving 更是恒等式。
+    # 给一个会误导的百分比，不如给 null 并在 saving_pct_note 里说明。
+    pct = cost["saving_pct"]
+    case.assertTrue(
+        pct is None or isinstance(pct, (int, float)),
+        f"{tag}cost.saving_pct 必须是数字或 None，实际 {type(pct).__name__}")
+    if pct is None:
+        case.assertIn(
+            "saving_pct_note", cost,
+            f"{tag}saving_pct 为 None 时必须给 saving_pct_note 说明原因（铁律 5）")
     case.assertGreaterEqual(cost["bytes_raw"], 0, f"{tag}bytes_raw 不能是负数")
     case.assertGreaterEqual(cost["tokens_this_reply"], 0, f"{tag}tokens_this_reply 不能是负数")
 
