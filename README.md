@@ -185,7 +185,6 @@ repo-cartographer --root ./my-project --budget tiny map
 
 ```json
 {
-  "root": "./my-project",
   "budget": "tiny",
   "limit": 1200,
   "dirs": [
@@ -200,36 +199,65 @@ repo-cartographer --root ./my-project --budget tiny map
 ### `symbols` — 符号表
 
 ```bash
-repo-cartographer --root ./my-project symbols --glob "src/**/*.ts" --budget normal
+repo-cartographer --root ./my-project symbols "src/**/*.ts" --budget normal
 ```
 
 要「那个东西定义在哪」时用这个，不要 `read` 整个文件。
 
+输出形态按预算档切换——表头格式和 `files[]` 都存在（本仓库实测）：
+
+```text
+tiny    ## repo_cartographer/cli.py
+          40 _mk_store                 # 表头只留路径；不带 files[]；续拉提示是 next 一句
+normal  ## repo_cartographer/cli.py [py] lines=393 symbols=15
+          40 _mk_store                 # 表头带语言/行数/符号数；带 files[]（只有 symbol_count）
+deep    同 normal 的表头；files[] 里同样只有 symbol_count，没有 symbols 数组
+```
+
 ```json
 {
-  "glob": "src/**/*.ts",
-  "matches": 42,
-  "symbols": [
-    {"path": "src/server.ts", "name": "handleRequest", "line": 257},
-    {"path": "src/server.ts", "name": "parseBody", "line": 301}
+  "status": "ok",
+  "query": "repo_cartographer/*.py",
+  "files": [
+    {"path": "repo_cartographer/cli.py", "lang": "py", "lines": 393, "symbol_count": 15}
   ],
-  "cost": {"bytes_raw": 20311, "tokens_this_reply": 402, "saving_pct": 92.1}
+  "matched_files": 9,
+  "files_returned": 3,
+  "budget": "normal",
+  "budget_bytes": 4000,
+  "truncated": true,
+  "cost": {"bytes_raw": 169085, "bytes_this_reply": 2200, "tokens_this_reply": 550, "saving_pct": 98.7},
+  "body": "## repo_cartographer/__init__.py [py] lines=35 symbols=1\n  21 __getattr__\n...",
+  "next_range": null,
+  "remaining": 6,
+  "next_cursor": "缩窄 glob 或换下一批文件",
+  "next_paths": ["repo_cartographer/cmd.py", "repo_cartographer/graph.py"]
 }
 ```
+
+三个要点，`files[]` 的形态和旧版 README 记的不一样：
+
+- **`files[]` 里没有 `symbols` 数组**，只有 `symbol_count`。符号名已经在 `body` 里（`行号 名字` 一行一个），
+  再序列化一遍就是双写。
+- **`tiny` 档不带 `files[]`**：小预算要的是"在哪个文件"，`body` 已经给了。
+- **`tiny` 档的续拉提示是 `next` 一句话**，不是 `next_cursor` + `next_paths` 路径数组（后者在 tiny 档比正文还占地方）。
 
 ### `read` — 定点读
 
 ```bash
 repo-cartographer --root ./my-project read src/server.ts --anchor handleRequest
-repo-cartographer --root ./my-project read src/server.ts --line 257 --around 40
+repo-cartographer --root ./my-project read src/server.ts --around 40
 ```
 
 ```json
 {
+  "status": "ok",
   "path": "src/server.ts",
   "lang": "ts",
   "total_lines": 842,
   "range": [257, 274],
+  "anchor": "handleRequest",
+  "anchor_match": "exact",
   "truncated": false,
   "cost": {"bytes_raw": 16218, "tokens_this_reply": 188, "saving_pct": 95.4},
   "body": "..."
@@ -237,6 +265,7 @@ repo-cartographer --root ./my-project read src/server.ts --line 257 --around 40
 ```
 
 `range` 是实际给出的行区间。`truncated: true` 表示预算把它切了——看 `range` 判断完整性，不要假设拿到了完整函数。
+锚点没精确命中时 `anchor_match` 会退化成 `text`，那一刻的 `range` 起点**不是**符号定义行。
 
 ### `search` — 索引内检索
 
@@ -248,6 +277,9 @@ repo-cartographer --root ./my-project search "createServer" --budget tiny
 
 - 纯文本装得下 → `mode: "plain"`，直接回 `path:line:内容`（对齐 grep，最省）
 - 装不下 → `mode: "structured"`，`results` 数组承载数据，`body` 只留摘要
+
+同一个 query 换个预算档就会换形态——`BUDGETS` 在本仓库三档实测：tiny/plain 680 B、
+normal/structured 281 B、deep/plain 2,612 B。形态选错了不是 bug，是正文放不放得下的直接结果。
 
 ```json
 {
@@ -271,23 +303,33 @@ repo-cartographer --root ./my-project search "createServer" --budget tiny
   "impl": {
     "path": "repo_cartographer/cmd.py",
     "symbol": "budget_bytes",
-    "range": [39, 48],
-    "tokens": 109
+    "range": [41, 46],
+    "body": "    41| def budget_bytes(budget: str) -> int:\n    42|     \"\"\"...\"\"\"\n...",
+    "tokens": 100
   },
   "impl_skipped": null
 }
 ```
 
+`impl` 除了位置还带 `body`——所以它是"实现本身"，拿到就不用再调 `read`。
+切片首尾的空行会被剥掉，但不会越过符号定义行（`[39,48]` 九行里四行是空行，现在收成 `[41,46]` 六行）。
+
 不带时 `impl: null`，`impl_skipped` 说明原因：
 `multi_file`（多文件都有同名定义）/ `no_symbol_match`（query 只是子串）/ `budget`（放不下）。
 
-**实测**（三个常用查询，真实 MCP 协议）：
+**实测**（真实 MCP 协议，本仓库 `budget_bytes`）：
 
 | 路线 | tokens |
 |---|---|
-| `search` + `read --anchor`（两次往返） | 3,400 |
-| `search --include-impl`（一次往返） | **2,259** |
-| 节省 | **33.6%** |
+| `search` + `read --anchor`（两次往返） | 574 + 429 = **1,003** |
+| `search --include-impl`（一次往返） | **574** |
+| 节省 | **42.8%** |
+
+上表省的不是 `impl.body` 的大小，而是**整个第二次回包**：`impl` 已经并进第一次的回包里，
+增量只有约 120 tok，而一次独立的 `read --anchor` 要 429 tok。
+
+注意预算档：`budget_bytes` 在 `tiny` 下 `impl_skipped: "budget"`（回包 313 tok 已经越过 1200 B），
+要一次拿到实现用 `normal` 或 `deep`。
 
 `impl` 的窗口按**符号边界**截断，不是固定行数：短函数不会连带后面几个函数。
 
@@ -302,13 +344,16 @@ repo-cartographer --root ./my-project dump --out codebase.map.tsv
 ```json
 {
   "out": "codebase.map.tsv",
-  "rows": 3187,
-  "bytes": 218744,
-  "cost": {"bytes_raw": 0, "tokens_this_reply": 0, "saving_pct": 100.0}
+  "files": 27,
+  "symbols": 564,
+  "json_bytes": 41236,
+  "cost": {"bytes_raw": 403908, "bytes_this_reply": 192, "tokens_this_reply": 53, "saving_pct": 99.95}
 }
 ```
 
-`tokens_this_reply: 0` 是这个命令存在的全部意义。
+**`tokens_this_reply` 不是 0**——这条回包自己也占约 190 B / 50 tok（只有一句统计和路径）。
+dump 的意义不在于这条回包是 0，而在于 `json_bytes`（这里 41 KB）留在了磁盘上、**没有进上下文**：
+全量图换成"一条 185 字节的确认"。要 0 成本就得别调它。
 
 ### `deps` — import 依赖
 
@@ -320,12 +365,15 @@ repo-cartographer --root ./my-project deps src/server.ts --budget normal
 
 ```json
 {
+  "status": "ok",
   "path": "src/server.ts",
   "imports": [
     {"raw": "./router", "resolved": "src/router.ts"},
     {"raw": "./store", "resolved": "src/store.ts"},
     {"raw": "express", "resolved": null}
   ],
+  "count": 3,
+  "resolved_count": 2,
   "cost": {"bytes_raw": 16218, "tokens_this_reply": 164, "saving_pct": 99.0}
 }
 ```

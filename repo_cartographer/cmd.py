@@ -481,16 +481,20 @@ def cmd_symbols(store, path_glob, budget="normal") -> dict:
         "cost": cost_of(body, scanned_bytes),
         "body": body,
     }
-    # 结构化副本只在 deep 档给。
+    # 结构化副本按预算分档给，但 **normal 及以上必须给**：
+    # 早先只给 deep，导致 normal 档只剩 body 却仍返回 truncated/remaining——
+    # 调用方看到"被截断了、还剩 1 个文件"却拿不到任何文件清单，
+    # 这是信息不一致（铁律 5：失败要显式，不能让人猜）。
     #
-    # 实测：tiny 档不需要（调用方要的是"在哪个文件"，body 里已有）；
-    # normal 档给了之后线上 4524B 超预算 1.1 倍——
-    # files[] 即使去掉符号名，路径+lang+lines+count 每文件仍要 ~50B。
-    # deep 档额度足够，且那时调用方确实可能想按结构过滤。
+    # deep 给完整字段；normal 只给路径，省掉 lang/lines/count（body 表头里都有）。
+    # tiny 不给：预算 1200B，files[] 每条 50B 会直接顶穿。
     if budget == "deep":
         result["files"] = files_out
         result["matched_files"] = total_matched
         result["files_returned"] = len(files_out)
+    elif budget == "normal":
+        result["files"] = [{"path": f["path"]} for f in files_out]
+        result["matched_files"] = total_matched
     result["budget"] = str(budget)
     result["budget_bytes"] = cap
     if truncated:
