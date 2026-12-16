@@ -1370,6 +1370,30 @@ def cmd_search(store, query, budget="normal", include_impl=False) -> dict:
             store, needle, impl_paths, body, cap, budget,
             already_used=_without_impl)
         result.update(impl_info)
+
+        # 给了 impl 就精简 body。
+        #
+        # 实测：搜 `_fit` 时 body 有 10 条命中占 934B，其中一半是噪音
+        # （README 里提到 _fit 的行、测试里同名的用例）。
+        # 而 impl 已经精确定位到 `cmd.py:66` 那个定义——用户要的答案
+        # 在第一行就给了，后面九行纯属稀释。
+        #
+        # 省下来的字节直接变成省的 token：
+        #   精简前 total 252 tok（body 934B + impl 50 tok）
+        #   精简后主要剩 impl 本身
+        #
+        # 但要**保留命中数**——"还有 9 处引用"这个事实本身有信息量，
+        # 只是不值得为它付 900 字节。用一句计数代替。
+        if impl_info.get("impl") and impl_paths:
+            _hit_lines = [ln for ln in body.splitlines() if ln.strip()]
+            _def_path = impl_paths[0]
+            _keep = [ln for ln in _hit_lines if _def_path in ln][:1]
+            _dropped = len(_hit_lines) - len(_keep)
+            if _keep and _dropped > 0:
+                result["body"] = (
+                    _keep[0] + f"\n（另有 {_dropped} 处引用，已省略——"
+                    "凡开 include_impl 就只看定义，要看全部别开这个参数）")
+                result["hits_omitted"] = _dropped
         # 如果 impl 让 body 让了路，这里**真的**裁 body。
         # 只加标记不裁等于超发——实测 4481B > 4000B，测试当场抓到。
         # 裁剪是对齐到行的（head_bytes 会切半行），所以用 _fit 而不是 head_bytes，
@@ -1383,7 +1407,24 @@ def cmd_search(store, query, budget="normal", include_impl=False) -> dict:
                 parts = parts[:-1] if len(parts) > 1 else parts
             result["body"] = "\n".join(parts)
             result["truncated"] = True
-            # body 变了，cost 要重算（自证字段必须反映真实发送量）
+        # ------------------------------------------------------------------
+        # cost 统一在最后算一次，量的是**整个回包**。
+        #
+        # 两处踩过的坑：
+        #  1. 只量 body：impl 那 296B 没算进去，搜 _fit 时报 44 tok
+        #     （真实约 178）——自证字段低报比不报更坏。
+        #  2. 中途算一次、裁剪后再算一次：两次互相覆盖，最后落在"只量 body"
+        #     那版上（budget_bytes 实测 cost 报 40B，实际 896B）。
+        # 所以放到所有 body/impl 调整之后，只算一次。
+        # 避开自引用：量除 cost 之外的字段，再把 cost 自身约 91B / 23 tok 加回。
+        # ------------------------------------------------------------------
+        if impl_info.get("impl"):
+            _payload = {k: v for k, v in result.items() if k != "cost"}
+            _payload_json = json.dumps(_payload, ensure_ascii=False)
+            result["cost"]["bytes_this_reply"] = utf8_len(_payload_json) + 91
+            result["cost"]["tokens_this_reply"] = est_tokens(_payload_json) + 23
+        elif impl_info.get("hits_omitted"):
+            # 没给 impl 但 body 被精简过（理论上不会同时发生，保险起见）
             result["cost"] = cost_of(result["body"], result["cost"]["bytes_raw"])
     return result
 
