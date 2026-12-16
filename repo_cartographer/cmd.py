@@ -589,6 +589,11 @@ def _window_slice(lines: list[str], start_line: int, around: int, budget_b: int)
         body = slice_text(start_line, end_line)
         truncated = True
     body, cut = _fit(body, budget_b)
+    # 超宽行检测：逐行收窄到只剩 start_line 仍超预算，说明**这一行本身**
+    # 就比预算宽（minified JS、base64 内嵌资源、超长字符串字面量）。
+    # 此时再按 next_range 续拉会进入死循环——每次都从这一行开始，
+    # 每次都装不下，永远拿不到后半截。调用方也看不出是 bug。
+    # 用一个显式标记告诉它"这行太宽，换 --budget deep 或者别的工具"。
     if cut:
         # 逐行收窄到底还是超预算（单行本身太宽），只能硬裁：
         # 此时 end 要跟着 body 里真正出现的最后一行回退，
@@ -597,6 +602,14 @@ def _window_slice(lines: list[str], start_line: int, around: int, budget_b: int)
         end_line = max(start_line, shown if shown is not None else start_line)
         truncated = True
     return body, start_line, end_line, truncated
+
+
+def _wide_line_at(lines: list[str], line_no: int, budget_b: int) -> bool:
+    """判断某一行单独放进预算里是否放不下（含行号前缀）。"""
+    if not (1 <= line_no <= len(lines)):
+        return False
+    probe = f"{line_no:>6}| {lines[line_no - 1]}"
+    return utf8_len(probe) > budget_b
 
 
 def _last_line_no(body: str) -> int | None:
@@ -631,6 +644,39 @@ def cmd_read(store, path, anchor=None, around=40, budget="normal") -> dict:
 
     anchor_used = None
     if anchor:
+        # 行号锚点：cli/mcp 的文档都写了"符号名或行号"，但实现只认符号名，
+        # 传 `3` 会被拿去 symbols 表里查然后报 anchor_not_found（实测）。
+        # 这在按 next_range 续拉时是致命的：next_range[0] 就是行号。
+        _anchor_s = str(anchor).strip()
+        if _anchor_s.lstrip("+-").isdigit():
+            _ln = int(_anchor_s)
+            if 1 <= _ln <= total_lines:
+                hits = [_ln]
+                anchor_used = "line"
+                start_line = max(1, _ln - 2)
+                budget_b0 = budget_bytes(budget)
+                body, s0, e0, cut0 = _window_slice(
+                    lines, start_line, around, budget_b0)
+                rest0 = max(0, total_lines - e0)
+                res0 = {
+                    "status": "ok",
+                    "path": path,
+                    "lang": lang,
+                    "total_lines": total_lines,
+                    "range": [s0, e0],
+                    "anchor": _anchor_s,
+                    "anchor_match": "line",
+                    "truncated": cut0 or rest0 > 0,
+                    "budget": str(budget),
+                    "budget_bytes": budget_b0,
+                    "cost": cost_of(body, total_bytes),
+                    "body": body,
+                }
+                if rest0 > 0:
+                    res0["next_range"] = [e0 + 1, min(total_lines, e0 + around)]
+                    res0["remaining_lines"] = rest0
+                return res0
+
         def symbol_hits() -> tuple[list[int], str | None]:
             exact = store.symbol_lines(path, str(anchor))
             if exact:
@@ -704,8 +750,22 @@ def cmd_read(store, path, anchor=None, around=40, budget="normal") -> dict:
         "body": body,
     }
     if rest > 0:
-        result["next_range"] = [end_line + 1, min(total_lines, end_line + around)]
-        result["remaining_lines"] = rest
+        nxt = end_line + 1
+        # 下一行如果本身就比预算还宽，next_range 会变成死循环：
+        # 每次都从这一行开始，每次都装不下。明确告诉调用方换方式，
+        # 而不是给一个永远拉不完的 next_range。
+        if _wide_line_at(lines, nxt, body_budget):
+            result["next_range"] = None
+            result["remaining_lines"] = rest
+            result["wide_line"] = {
+                "line": nxt,
+                "bytes": utf8_len(lines[nxt - 1]),
+                "note": ("这一行本身超过预算，继续拉也是半截。"
+                         "换更宽的 --budget，或用 grep -n / sed -n 按字符窗口取"),
+            }
+        else:
+            result["next_range"] = [nxt, min(total_lines, end_line + around)]
+            result["remaining_lines"] = rest
     return result
 
 
