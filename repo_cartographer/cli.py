@@ -151,6 +151,12 @@ def build_parser() -> argparse.ArgumentParser:
 
     sp = sub.add_parser("deps", parents=[common], help="看某文件的 import 关系")
     sp.add_argument("path", help="相对仓库根的路径")
+    sp.add_argument(
+        "--reverse", action="store_true",
+        help="反查：谁 import 了这个文件（回答「改这里会影响谁」）")
+    sp.add_argument(
+        "--depth", type=int, default=1,
+        help="配合 --reverse：向上追几层依赖，默认 1，最大 5")
     sp.set_defaults(func=_cmd_deps)
 
     sp = sub.add_parser("stats", parents=[common], help="库的统计信息（不扫盘）")
@@ -212,7 +218,11 @@ def _cmd_search(args) -> int:
 
 def _cmd_deps(args) -> int:
     with _mk_store(args) as store:
-        r = cmd.cmd_deps(store, args.path, budget=args.budget)
+        r = cmd.cmd_deps(
+            store, args.path, budget=args.budget,
+            reverse=getattr(args, "reverse", False),
+            depth=getattr(args, "depth", 1),
+        )
     return _emit(r, args.json)
 
 

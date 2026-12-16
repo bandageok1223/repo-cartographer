@@ -203,6 +203,8 @@ TOOLS: list[dict] = [
         "description": (
             "查看某个文件的 import 依赖：原始 import 字符串 + 解析后的仓库内目标路径。"
             "用于「改这里会不会牵连到别处」这类影响面判断。"
+            "把 reverse 设成 true 则方向反过来：查「谁 import 了这个文件」，"
+            "这才是回答问题「我改这个文件会炸哪些地方」的正确用法。"
         ),
         "inputSchema": {
             "type": "object",
@@ -210,6 +212,17 @@ TOOLS: list[dict] = [
                 "path": _prop(
                     "string",
                     "文件路径，相对项目根，例如 'repo_cartographer/mcp_server.py'。",
+                ),
+                "reverse": _prop(
+                    "boolean",
+                    "true = 反查依赖者（谁 import 了我），用于影响面分析；"
+                    "false（默认）= 正向查我 import 了谁。",
+                    default=False,
+                ),
+                "depth": _prop(
+                    "integer",
+                    "配合 reverse：向上追几层，1 = 直接依赖者，默认 1，最大 5。",
+                    default=1,
                 ),
                 "budget": _prop(
                     "string",
@@ -594,7 +607,16 @@ class Server:
                 },
                 is_error=True,
             )
-        return _wrap(fn(store, path, budget))
+        # reverse / depth 只在显式传了才带，保证旧调用行为不变
+        kwargs = {}
+        if "reverse" in args:
+            kwargs["reverse"] = bool(args.get("reverse"))
+        if "depth" in args:
+            try:
+                kwargs["depth"] = int(args.get("depth"))
+            except (TypeError, ValueError):
+                raise _RpcError(INVALID_PARAMS, "depth 必须是整数")
+        return _wrap(fn(store, path, budget, **kwargs))
 
     # -- 分发 -------------------------------------------------------------
 

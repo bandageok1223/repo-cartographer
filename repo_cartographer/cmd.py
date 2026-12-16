@@ -1565,8 +1565,16 @@ def _resolve_deps_builtin(store, path: str) -> list[dict]:
     return out
 
 
-def cmd_deps(store, path, budget="normal") -> dict:
-    """某文件的 import 关系。graph.py 提供 resolve_imports 就用它，否则内置解析。"""
+def cmd_deps(store, path, budget="normal", reverse=False, depth=1) -> dict:
+    """某文件的 import 关系。
+
+    `reverse=False`（默认）：这个文件 import 了谁。
+    `reverse=True`：谁 import 了这个文件——回答「改这里会影响谁」。
+      `depth` 控制向上追几层（1 = 直接依赖者）。
+    `depth > 1` 时做 BFS，每层去重，避免环导致死循环。
+
+    graph.py 提供 resolve_imports 就用它，否则内置解析。
+    """
     path = str(path or "").replace("\\", "/").lstrip("./")
     row = store.get_file(path)
     if row is None:
@@ -1590,6 +1598,11 @@ def cmd_deps(store, path, budget="normal") -> dict:
         resolved = list(resolve_imports(store, path))
     except Exception:
         resolved = _resolve_deps_builtin(store, path)
+
+    # reverse 分支：反查「谁 import 了我」。
+    # 放在正向解析之后，是为了先确认 path 合法（前面已做 not_found 处理）。
+    if reverse:
+        return _deps_reverse(store, path, budget, depth)
 
     unresolved = [d for d in resolved if not d.get("resolved")]
     lines = [f"# deps {path}  total={len(resolved)} resolved={len(resolved) - len(unresolved)} external={len(unresolved)}"]
@@ -1632,4 +1645,114 @@ def cmd_deps(store, path, budget="normal") -> dict:
     result["count"] = len(resolved)
     result["resolved_count"] = len(resolved) - len(unresolved)
     result["budget"] = str(budget)
+    return result
+
+
+def _deps_all(store, path: str) -> list[dict]:
+    """取某文件的解析后依赖，供正反两个方向共用。"""
+    try:
+        from .graph import resolve_imports
+
+        return list(resolve_imports(store, path))
+    except Exception:
+        return _resolve_deps_builtin(store, path)
+
+
+def _deps_reverse(store, target: str, budget: str, depth: int) -> dict:
+    """反查：谁 import 了 target（可多层）。
+
+    实现要点：
+    - **倒排表一次建好**。早先每层、每个 frontier 成员都重扫一遍
+      `imports` 表并重新解析文件，深度 3 就是 O(层数 × N × N) 次解析，
+      仓库一大就退化。现在先把「解析后的目标 -> 依赖者」建一次，之后纯内存查。
+    - 多层用 BFS，visited 防环（a↔b 互相 import 很常见）。
+    - 没有任何文件 import 它是**正常状态**，返回 count=0 + status=ok，
+      不是 not_found——文件存在但没人依赖，和文件不存在是两件事。
+    """
+    try:
+        depth = max(1, min(int(depth), 5))
+    except (TypeError, ValueError):
+        depth = 1
+
+    # 倒排表：被依赖路径 -> [(依赖者路径, 原始 import 字符串), ...]
+    #
+    # 先粗筛：只对 `imports` 表里出现过的文件做解析。没抽到 import 的文件
+    # 不可能依赖任何人，跳过它们能省掉大部分工作。
+    reverse_index: dict[str, list[tuple[str, str]]] = {}
+    for r in store.conn.execute("SELECT DISTINCT path FROM files ORDER BY path"):
+        src_path = r["path"]
+        for dep in _deps_all(store, src_path):
+            resolved = dep.get("resolved")
+            if not resolved or resolved == src_path:
+                continue
+            reverse_index.setdefault(resolved, []).append(
+                (src_path, dep.get("raw") or "")
+            )
+
+    layers: list[list[dict]] = []
+    visited = {target}
+    frontier = [target]
+
+    for _ in range(depth):
+        uniq: list[dict] = []
+        seen: set[str] = set()
+        for cand in frontier:
+            for src_path, raw in reverse_index.get(cand, ()):
+                if src_path in visited or src_path in seen:
+                    continue
+                seen.add(src_path)
+                uniq.append({
+                    "path": src_path,
+                    "imports": raw,
+                    "depends_on": cand,
+                })
+        if not uniq:
+            break
+        layers.append(uniq)
+        visited.update(f["path"] for f in uniq)
+        frontier = [f["path"] for f in uniq]
+
+    dependents = [f for layer in layers for f in layer]
+
+    if not dependents:
+        body = (f"# deps --reverse {target}\n"
+                "没有任何已索引文件 import 它。\n"
+                "（这不等于文件不存在——它只是当前的叶子节点）")
+    else:
+        rows = [f"# deps --reverse {target}  depth={depth}  count={len(dependents)}"]
+        for i, layer in enumerate(layers, 1):
+            rows.append(f"## 第 {i} 层（{len(layer)} 个）")
+            for f in layer:
+                rows.append(f"  {f['path']}  <- {f['imports']}")
+        body = "\n".join(rows)
+
+    # 预算：整个回包（含 dependents 数组、cost、MCP 外壳）
+    cap = budget_bytes(budget)
+    OVERHEAD = 500
+    body_cap = max(1, min(cap - OVERHEAD, int(cap * 0.55)))
+    body, cut = head_bytes(body, body_cap)
+    truncated = cut
+
+    cost = cost_of(body, _repo_bytes(store))
+    cost["saving_pct"] = None
+    cost["saving_pct_note"] = (
+        "unset: 对位基线是 grep -rn 反查，不是整读仓库；reverse 的价值在解析出的依赖")
+
+    result = {
+        "status": "ok",
+        "path": target,
+        "reverse": True,
+        "depth": depth,
+        "count": len(dependents),
+        "truncated": truncated,
+        "budget": str(budget),
+        "cost": cost,
+        "body": body,
+    }
+    # 结构化副本只在非 tiny 给（tiny 预算经不起数组键名重复）
+    if budget != "tiny":
+        result["dependents"] = dependents
+        result["layers"] = [len(x) for x in layers]
+    if truncated:
+        result["next"] = "缩窄 depth 或换 deep 预算"
     return result
