@@ -435,13 +435,44 @@ def extract_symbols(text: str, lang: str) -> list[dict]:
     seen: set[tuple[str, int]] = set()
 
     if lang == "doc":
+        # `doc` 这一档混了两种完全不同的东西：Markdown 和 YAML/TOML/INI。
+        # 只有 Markdown 的 `# 标题` 是"符号"；YAML 的 `# 注释` 不是——
+        # 但两者都以 `#` 开头，于是 YAML 注释被当成 Markdown 标题抽了出来。
+        #
+        # 实测（express）：.github/workflows/codeql.yml 抽出 12 个"符号"，
+        # 全是英文句子，比如
+        #     'in the scenario where we already had a run going for that PR'
+        # 搜 `use` 时这些句子排在真符号前面，把 `app.use` 挤出结果。
+        #
+        # 判据：只看真正的 Markdown 文件。标题还必须是短句（不含句号结尾的
+        # 完整句子、不以小写开头的好几行文字），避免把注释正文当标题。
+        # 这里拿不到文件扩展名（调用方只传了 text 和 lang），
+        # 所以按**内容形态**判断是不是 Markdown：
+        # Markdown 的标题行占整行、以 `# ` 开头、且前面没有缩进。
+        # YAML 注释多半缩进在键下面，或本身就是完整句子。
+        _md_like = sum(
+            1 for ln in text.splitlines()
+            if _MD_HEADING.match(ln) and not ln[:1].isspace()
+        )
+        _yaml_like = sum(
+            1 for ln in text.splitlines()
+            if re.match(r"^\s+[\w\-.]+\s*:", ln) or re.match(r"^[\w\-.]+:\s*$", ln)
+        )
+        # YAML 特征比 Markdown 标题多 → 这是配置文件，注释不是符号
+        if _yaml_like > _md_like:
+            return symbols
         for i, line in enumerate(text.splitlines(), 1):
             m = _MD_HEADING.match(line)
-            if m:
-                name = m.group("n").strip()
-                if name and (name, i) not in seen:
-                    seen.add((name, i))
-                    symbols.append({"name": name, "line": i})
+            if not m:
+                continue
+            name = m.group("n").strip()
+            # 标题不会是"一整段英文句子"：带句号结尾、或超过 80 字符的，
+            # 基本都是注释正文被误读。
+            if not name or len(name) > 80 or name.endswith("."):
+                continue
+            if (name, i) not in seen:
+                seen.add((name, i))
+                symbols.append({"name": name, "line": i})
         return symbols
 
     # Python：模块/类/函数的文档字符串里经常逐行抄着接口契约，例如

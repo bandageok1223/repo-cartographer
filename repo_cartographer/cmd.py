@@ -1283,20 +1283,44 @@ def cmd_search(store, query, budget="normal", include_impl=False) -> dict:
 
     # 排序：实现优先于测试，测试优先于文档。
     # 理由：搜一个函数名时，用户想看到的是它的定义，不是 30 处调用它的断言。
-    def _rank(item: tuple) -> tuple[int, str, int]:
+    def _rank(item: tuple, is_symbol: bool = True) -> tuple[int, int, str, int]:
+        # 精确同名排最前，这条比"是不是测试文件"更重要。
+        #
+        # 实测（express）：搜 `use` 时，body 前三条是
+        #     loadUser / users / users2
+        # 真答案 `app.use`（lib/application.js:190）排在十几条之后。
+        # 因为原来的排序只按 测试/文档/源码 分档，同档内按路径字母序，
+        # `examples/...` 天然排在 `lib/...` 前面。
+        # 用户搜一个确切的词，同名定义永远是他要的。
+        #
+        # 注意：content_hits 的第三项是**整行文本**而不是符号名，
+        # 对它不能做精确同名判断，否则 `var use = 1` 这种行会误判成定义。
+        exact = 1
+        if is_symbol and len(item) > 2:
+            if str(item[2]).lower() == needle.lower():
+                exact = 0
         path = item[0]
         lower = path.lower()
+        # 目录权重。实测（express）搜 `render` 时 5 处真同名定义里，
+        # `examples/view-constructor/github-view.js:36` 排在
+        # `lib/application.js:522` 前面——纯字典序的结果。
+        # 但 examples 是用法演示，lib 才是发布代码；用户问"实现在哪"，
+        # 答案几乎总在 lib/src 里。
         if (lower.startswith("tests/") or "/tests/" in lower
                 or "/test_" in lower or lower.startswith("test_")):
+            tier = 3
+        elif (lower.startswith("examples/") or "/examples/" in lower
+              or lower.startswith("docs/") or "/docs/" in lower
+              or lower.startswith("bench/")):
             tier = 2
         elif lower.endswith((".md", ".txt", ".rst")):
-            tier = 3
+            tier = 4
         else:
             tier = 1
-        return (tier, path, int(item[1]))
+        return (exact, tier, path, int(item[1]))
 
-    sym_hits.sort(key=_rank)
-    content_hits.sort(key=_rank)
+    sym_hits.sort(key=lambda x: _rank(x, True))
+    content_hits.sort(key=lambda x: _rank(x, False))
 
     cap = budget_bytes(budget)
     # search 的元数据也不轻（status/query/mode/truncated/cost/budget 等，
@@ -1494,6 +1518,21 @@ def cmd_search(store, query, budget="normal", include_impl=False) -> dict:
                     _keep[0] + f"\n（另有 {_dropped} 处引用，已省略——"
                     "凡开 include_impl 就只看定义，要看全部别开这个参数）")
                 result["hits_omitted"] = _dropped
+        # results 同样让路。
+        #
+        # 实测（flask，搜 render_template）：results 占 1953B，
+        # 而 impl 只有 789B——命中列表是实现的 2.5 倍。
+        # 这和 body 双写是同一个毛病：用户开 include_impl 要的是那段代码，
+        # 十几条命中（大半还是 tests/ 里的同名测试）只是噪音。
+        #
+        # 只保留定义所在文件的那几条，其余压成计数。
+        if impl_info.get("impl") and impl_paths and result.get("results"):
+            _def_path = impl_paths[0]
+            _keep_recs = [x for x in result["results"] if x.get("path") == _def_path]
+            _cut = len(result["results"]) - len(_keep_recs)
+            if _keep_recs and _cut > 0:
+                result["results"] = _keep_recs
+                result["results_omitted"] = _cut
         # 如果 impl 让 body 让了路，这里**真的**裁 body。
         # 只加标记不裁等于超发——实测 4481B > 4000B，测试当场抓到。
         # 裁剪是对齐到行的（head_bytes 会切半行），所以用 _fit 而不是 head_bytes，
